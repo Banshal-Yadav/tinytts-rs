@@ -1,4 +1,4 @@
-use crate::onnx::Dt;
+﻿use crate::onnx::Dt;
 use crate::tensor::{norm_axis, strides, T};
 
 pub fn reshape(x: &T, shape: &[i64]) -> T {
@@ -143,7 +143,7 @@ pub fn slice(x: &T, starts: &[i64], ends: &[i64], axes: &[i64], steps: &[i64]) -
 ///
 /// Returns `Some(())` when it handled the copy. The condition is: exactly one
 /// axis is narrowed, its step is 1, and the narrowed axis is the outermost one
-/// that is not fully selected — so the selected elements form `outer` runs of
+/// that is not fully selected â€” so the selected elements form `outer` runs of
 /// `inner` contiguous elements each.
 #[allow(clippy::too_many_arguments)]
 fn slice_contiguous(
@@ -615,8 +615,11 @@ pub fn reduce_sum(x: &T, axes: &[i64], keep: bool) -> T {
         let mut oi = 0;
         for i in 0..r {
             if ax.contains(&i) {
+                // A reduced axis always addresses output index 0: with
+                // `keepdims` it is a size-1 axis, without it, it is gone. It must
+                // never contribute `idx[i]` to the output offset, or the write
+                // runs off the end of the buffer.
                 if keep {
-                    omap[i] = oi;
                     oi += 1;
                 }
             } else {
@@ -641,3 +644,280 @@ pub fn reduce_sum(x: &T, axes: &[i64], keep: bool) -> T {
     }
     out
 }
+
+/// ONNX `ReduceMean`. Shares the reduction indexing with `reduce_sum`, then
+/// divides by the number of elements reduced.
+pub fn reduce_mean(x: &T, axes: &[i64], keep: bool) -> T {
+    let r = x.dims.len();
+    let ax: Vec<usize> = if axes.is_empty() {
+        (0..r).collect()
+    } else {
+        axes.iter().map(|&a| norm_axis(a, r)).collect()
+    };
+    let count: usize = ax.iter().map(|&a| x.dims[a]).product::<usize>().max(1);
+    let mut out = reduce_sum(x, axes, keep);
+    let inv = 1.0 / count as f32;
+    for v in out.fm().iter_mut() {
+        *v *= inv;
+    }
+    out
+}
+
+/// ONNX `Tile`: repeat `x` `repeats[i]` times along axis `i`.
+///
+/// The naive form decodes the flat output index into a multi-index with `r`
+/// integer divisions *per element*. For the flow transformer this was the single
+/// largest op in `flow_lm_main` (337 ms/synthesis, 46% of the graph) despite
+/// moving only 1.56 MB/frame - the divisions, not the bytes, were the cost.
+///
+/// The innermost axis is contiguous in both source and destination, so it can be
+/// copied as whole rows; the leading `r-1` axes then advance as an odometer with
+/// no division at all. Source offsets are rebuilt from precomputed strides.
+pub fn tile(x: &T, repeats: &[i64]) -> T {
+    let r = x.dims.len();
+    assert_eq!(repeats.len(), r, "Tile repeats rank mismatch");
+    let od: Vec<usize> = (0..r).map(|i| x.dims[i] * repeats[i].max(0) as usize).collect();
+    let mut out = T::new(x.dt, od.clone());
+    let total = out.len();
+    if total == 0 {
+        return out;
+    }
+    let esz = x.dt.size();
+    let src = &x.d;
+    let dst = out.dm();
+
+    // Scalar / empty-rank source: every output element is the same value.
+    if r == 0 {
+        let b = src[..esz].to_vec();
+        for c in dst.chunks_exact_mut(esz) {
+            c.copy_from_slice(&b);
+        }
+        return out;
+    }
+
+    let tail = x.dims[r - 1]; // contiguous run shared by both layouts
+    let row_bytes = tail * esz;
+    let rep_tail = repeats[r - 1].max(0) as usize;
+    let xs = strides(&x.dims);
+
+    // Leading r-1 axes, advanced as an odometer over the OUTPUT extents. The
+    // source offset is taken modulo the source extents, because a tile repeats
+    // the source block rather than walking past it. This is per-row work, not
+    // per-element, so the modulo costs nothing next to the row copy.
+    let outer: usize = od[..r - 1].iter().product();
+    let mut idx = vec![0usize; r - 1];
+    let mut doff = 0usize; // byte offset of the current destination row
+
+    for _ in 0..outer {
+        let mut soff = 0usize;
+        for a in 0..r - 1 {
+            soff += (idx[a] % x.dims[a]) * xs[a];
+        }
+        let s = soff * esz;
+        let mut d = doff;
+        for _ in 0..rep_tail {
+            dst[d..d + row_bytes].copy_from_slice(&src[s..s + row_bytes]);
+            d += row_bytes;
+        }
+        doff += rep_tail * row_bytes;
+
+        // Increment the odometer; a carry off the top ends the iteration.
+        let mut a = r - 1;
+        loop {
+            if a == 0 {
+                return out;
+            }
+            a -= 1;
+            idx[a] += 1;
+            if idx[a] < od[a] {
+                break;
+            }
+            idx[a] = 0;
+        }
+    }
+    out
+}
+
+/// ONNX `Split`. `sizes` is `None` when the node uses the `split` attribute;
+/// `n_out` is the number of node outputs (used for the equal-split default).
+pub fn split(x: &T, axis: i64, sizes: Option<&[i64]>, n_out: usize) -> Vec<T> {
+    let r = x.dims.len();
+    let ax = norm_axis(axis, r);
+    let total = x.dims[ax];
+    let sz: Vec<usize> = match sizes {
+        None => {
+            let each = total / n_out.max(1);
+            vec![each; n_out]
+        }
+        Some(s) => {
+            let mut v: Vec<usize> = s
+                .iter()
+                .map(|&e| if e < 0 { 0 } else { e as usize })
+                .collect();
+            let known: usize = v.iter().sum();
+            let neg = v.iter().filter(|&&e| e == 0).count();
+            if neg > 0 {
+                let rest = total.saturating_sub(known);
+                for e in v.iter_mut() {
+                    if *e == 0 {
+                        *e = rest / neg;
+                    }
+                }
+            }
+            v
+        }
+    };
+    let outer: usize = x.dims[..ax].iter().product();
+    let inner: usize = x.dims[ax + 1..].iter().product();
+    let esz = x.dt.size();
+    let src = &x.d;
+    let mut outs = Vec::with_capacity(sz.len());
+    let mut off = 0usize;
+    for &len in &sz {
+        let mut od = x.dims.clone();
+        od[ax] = len;
+        let mut out = T::new(x.dt, od);
+        let dst = out.dm();
+        for o in 0..outer {
+            let s = (o * total + off) * inner * esz;
+            let d = o * len * inner * esz;
+            let n = len * inner * esz;
+            if n > 0 {
+                dst[d..d + n].copy_from_slice(&src[s..s + n]);
+            }
+        }
+        off += len;
+        outs.push(out);
+    }
+    outs
+}
+
+/// ONNX `ScatterND` (reduction="none"): copy `data`, then write `updates` at
+/// the positions named by `indices`. `indices` has shape `[..., k]`; each tuple
+/// indexes the first `k` axes of `data` and the remaining axes are a slice.
+pub fn scatter_nd(data: &T, indices: &T, updates: &T) -> T {
+    let r = data.dims.len();
+    let k = *indices.dims.last().expect("ScatterND: indices rank 0");
+    assert!(k <= r, "ScatterND: index depth {k} > data rank {r}");
+    let n_idx: usize = indices.dims[..indices.dims.len() - 1]
+        .iter()
+        .product::<usize>()
+        .max(1);
+    let idx = indices.ints();
+    let tail: usize = data.dims[k..].iter().product();
+    let esz = data.dt.size();
+    let usz = updates.dt.size();
+    let mut out = T::new(data.dt, data.dims.clone());
+    out.dm().copy_from_slice(&data.d);
+    let ds = strides(&data.dims);
+    let dst = out.dm();
+    let up = &updates.d;
+    for i in 0..n_idx {
+        let mut off = 0usize;
+        for d in 0..k {
+            let mut v = idx[i * k + d];
+            if v < 0 {
+                v += data.dims[d] as i64;
+            }
+            assert!(
+                v >= 0 && (v as usize) < data.dims[d],
+                "ScatterND: index {v} out of range on axis {d}"
+            );
+            off += v as usize * ds[d];
+        }
+        for s in 0..tail {
+            let d = (off + s) * esz;
+            let u = (i * tail + s) * usz;
+            dst[d..d + esz].copy_from_slice(&up[u..u + usz]);
+        }
+    }
+    out
+}
+
+/// ONNX `MatMulInteger`: `A(i8|u8) x B(i8) + zero points -> i32`.
+///
+/// **The accumulation is not exact, and this matters.** When `A` is `uint8`,
+/// ONNX Runtime's MLAS kernel multiplies with `VPMADDUBSW`, which sums operand
+/// *pairs* in **int16 with saturation** before accumulating into int32. On this
+/// model's activations that clamping fires: e.g. `186*(-70) + 230*(-87) =
+/// -33030` saturates to `-32768`, a 262 difference against exact arithmetic.
+/// Verified against ORT on all five graphs: exact int64 accumulation disagrees
+/// on 1-188 elements per node; the saturating pair sum matches every element.
+///
+/// The zero points are **not** folded into the operands either (that would
+/// change which products saturate). ORT computes `sat_pair_sum(A, B)` on the raw
+/// values, then corrects by `- a_zp*sum(B) - b_zp*sum(A) + k*a_zp*b_zp`.
+///
+/// `A` int8 uses `VPMADDWD`, which does not saturate, so that path accumulates
+/// exactly.
+pub fn matmul_integer(a: &T, b: &T, azp: Option<&T>, bzp: Option<&T>) -> T {
+    let ar = a.dims.len();
+    let br = b.dims.len();
+    let (m, k) = (a.dims[ar - 2], a.dims[ar - 1]);
+    let (k2, n) = (b.dims[br - 2], b.dims[br - 1]);
+    assert_eq!(k, k2, "MatMulInteger k mismatch {k} {k2}");
+    let mut od: Vec<usize> = if ar >= br {
+        a.dims[..ar - 2].to_vec()
+    } else {
+        b.dims[..br - 2].to_vec()
+    };
+    od.push(m);
+    od.push(n);
+    let mut out = T::new(Dt::I32, od);
+    let av = a.ints();
+    let bv = b.ints();
+    let abatch: usize = a.dims[..ar - 2].iter().product::<usize>().max(1);
+    let bbatch: usize = b.dims[..br - 2].iter().product::<usize>().max(1);
+    let batch = abatch.max(bbatch);
+    let az = azp.map(|t| t.ints());
+    let bz = bzp.map(|t| t.ints());
+    let o = unsafe { std::slice::from_raw_parts_mut(out.dm().as_mut_ptr() as *mut i32, m * n) };
+    let pick = |v: &Option<Vec<i64>>, bi: usize| -> i64 {
+        match v {
+            None => 0,
+            Some(s) if s.is_empty() => 0,
+            Some(s) if s.len() == 1 => s[0],
+            Some(s) => s[bi.min(s.len() - 1)],
+        }
+    };
+    let saturating = a.dt == Dt::U8;
+    for bi in 0..batch {
+        let ao = if abatch == 1 { 0 } else { bi * m * k };
+        let bo = if bbatch == 1 { 0 } else { bi * k * n };
+        let za = pick(&az, bi);
+        let zb = pick(&bz, bi);
+        let base = if batch == 1 { 0 } else { bi * m * n };
+        for i in 0..m {
+            let arow = &av[ao + i * k..ao + (i + 1) * k];
+            let a_sum: i64 = arow.iter().sum();
+            for j in 0..n {
+                let mut acc: i64 = 0;
+                if saturating {
+                    // VPMADDUBSW: saturate each adjacent-pair sum to int16.
+                    let mut kk = 0;
+                    while kk < k {
+                        let mut p = arow[kk] * bv[bo + kk * n + j];
+                        if kk + 1 < k {
+                            p += arow[kk + 1] * bv[bo + (kk + 1) * n + j];
+                        }
+                        acc += p.clamp(-32768, 32767);
+                        kk += 2;
+                    }
+                } else {
+                    // VPMADDWD: exact i16 x i16 -> i32, no saturation.
+                    for kk in 0..k {
+                        acc += arow[kk] * bv[bo + kk * n + j];
+                    }
+                }
+                let mut b_sum: i64 = 0;
+                for kk in 0..k {
+                    b_sum += bv[bo + kk * n + j];
+                }
+                o[base + i * n + j] =
+                    (acc - za * b_sum - zb * a_sum + k as i64 * za * zb) as i32;
+            }
+        }
+    }
+    out
+}
+

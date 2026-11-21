@@ -12,6 +12,22 @@ pub enum Dt {
     Bool,
 }
 
+/// Short lowercase name, for diagnostic output.
+impl Dt {
+    pub fn name(self) -> &'static str {
+        match self {
+            Dt::F32 => "f32",
+            Dt::F16 => "f16",
+            Dt::I8 => "i8",
+            Dt::U8 => "u8",
+            Dt::I32 => "i32",
+            Dt::I64 => "i64",
+            Dt::F64 => "f64",
+            Dt::Bool => "bool",
+        }
+    }
+}
+
 impl Dt {
     pub fn from_onnx(v: i32) -> Dt {
         match v {
@@ -150,6 +166,18 @@ pub fn parse_tensor(b: &[u8]) -> Tensor {
             Dt::F32 => f32v.iter().flat_map(|v| v.to_le_bytes()).collect(),
             Dt::I64 => i64v.iter().flat_map(|v| v.to_le_bytes()).collect(),
             Dt::I32 => i32v.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            // int8/uint8/int16 initializers may arrive packed into `int32_data`
+            // (field 5) instead of `raw_data` (field 9). The exporter used by the
+            // Pocket TTS int8 graphs does this for every `zero_point` scalar.
+            Dt::I8 | Dt::U8 | Dt::F16 => {
+                let esz = dt.size();
+                let mut out = Vec::with_capacity(i32v.len() * esz);
+                for &v in &i32v {
+                    out.extend_from_slice(&v.to_le_bytes()[..esz]);
+                }
+                out
+            }
+            Dt::Bool => i32v.iter().map(|&v| v as u8).collect(),
             _ => panic!("tensor {dt:?} without raw_data"),
         }
     };

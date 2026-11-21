@@ -373,8 +373,7 @@ pub fn elem_chain(a: &T, b: &T, c: &T, op1: u8, op2: u8) -> T {
             }
             return out;
         }
-    }
-    // Fast path: two operands share the output shape and the third is a
+    }    // Fast path: two operands share the output shape and the third is a
     // per-channel `[1, C, 1]` or last-dim `[.., 1]` vector.
     if let Some(()) = elem_chain_bcast(&[a, b, c], &dims, ov, op1, op2) {
         return out;
@@ -462,7 +461,13 @@ fn broadcast_dims(ts: &[&T]) -> Vec<usize> {
     for t in ts {
         let off = r - t.dims.len();
         for (i, &d) in t.dims.iter().enumerate() {
-            out[off + i] = out[off + i].max(d);
+            // A 0-length axis broadcasts to 0, not to 1: `max` alone would
+            // inflate it and make the kernel index an empty operand.
+            if d == 0 {
+                out[off + i] = 0;
+            } else if out[off + i] != 0 {
+                out[off + i] = out[off + i].max(d);
+            }
         }
     }
     out

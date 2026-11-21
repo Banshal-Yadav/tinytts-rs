@@ -28,6 +28,32 @@ fn binop_out_dtype(a: Dt, b: Dt, op: u8) -> Dt {
     }
 }
 
+/// ONNX multidirectional broadcast shape for two operands.
+///
+/// Right-aligns the ranks, then takes the max per axis. A `1` broadcasts; any
+/// other mismatch is rejected by the caller. Needed in addition to
+/// `broadcast()` because the fast paths have to name the output rank explicitly:
+/// `[32] op [1,1,1]` is `[1,1,32]` in ONNX, not `[32]`.
+fn broadcast_dims2(a: &[usize], b: &[usize]) -> Vec<usize> {
+    let r = a.len().max(b.len());
+    let mut od = vec![1usize; r];
+    let off_a = r - a.len();
+    let off_b = r - b.len();
+    for i in 0..r {
+        let da = if i >= off_a { a[i - off_a] } else { 1 };
+        let db = if i >= off_b { b[i - off_b] } else { 1 };
+        od[i] = if da == 1 {
+            db
+        } else if db == 1 {
+            da
+        } else {
+            assert_eq!(da, db, "binary: shapes {a:?} and {b:?} do not broadcast");
+            da
+        };
+    }
+    od
+}
+
 pub fn binary(a: &T, b: &T, op: u8) -> T {
     let dt = binop_out_dtype(a.dt, b.dt, op);
     // Fast paths for the shapes that dominate the profile. All three require
@@ -53,9 +79,11 @@ fn binary_f32_fast(a: &T, b: &T, op: u8) -> Option<T> {
         apply_f32(ov, av, bv, op);
         return Some(out);
     }
-    // scalar (either side)
+    // scalar (either side). The result keeps the *broadcast* rank, not just the
+    // non-scalar operand's dims: ONNX pads `[1,1,1]` against `[32]` to `[1,1,32]`.
     if b.len() == 1 {
-        let mut out = T::new(Dt::F32, a.dims.clone());
+        let od = broadcast_dims2(&a.dims, &b.dims);
+        let mut out = T::new(Dt::F32, od);
         let ov = out.fm();
         let s = bv[0];
         for (o, &x) in ov.iter_mut().zip(av.iter()) {
@@ -64,7 +92,8 @@ fn binary_f32_fast(a: &T, b: &T, op: u8) -> Option<T> {
         return Some(out);
     }
     if a.len() == 1 {
-        let mut out = T::new(Dt::F32, b.dims.clone());
+        let od = broadcast_dims2(&a.dims, &b.dims);
+        let mut out = T::new(Dt::F32, od);
         let ov = out.fm();
         let s = av[0];
         for (o, &y) in ov.iter_mut().zip(bv.iter()) {
@@ -671,39 +700,84 @@ pub fn cast(x: &T, to: Dt) -> T {
 }
 
 pub fn where_(c: &T, a: &T, b: &T) -> T {
-    let (od, cv, _) = broadcast(c, c);
-    let (od2, av, bv) = broadcast(a, b);
-    let od = if od2.len() > od.len() { od2 } else { od };
+    // ONNX `Where` broadcasts all three operands together. Taking the shape from
+    // whichever pair happens to have the higher rank is wrong: the encoder's
+    // `/downsample/conv/Where` has cond [1,1,1], X [1,512,1], Y [1,512,16], all
+    // rank 3, and the result must be [1,512,16]. Folding the condition into the
+    // same broadcast also gives it a proper index mapping, which the flat
+    // `cvals[i]` read did not have.
+    let r = c.dims.len().max(a.dims.len()).max(b.dims.len());
+    let pad = |d: &[usize]| -> Vec<usize> {
+        let mut v = vec![1usize; r];
+        v[r - d.len()..].copy_from_slice(d);
+        v
+    };
+    let cd = pad(&c.dims);
+    let ad = pad(&a.dims);
+    let bd = pad(&b.dims);
+    let mut od = vec![1usize; r];
+    for i in 0..r {
+        // ONNX broadcasts a 0-length axis with a 1-length axis to 0, not 1.
+        // Priming feeds an empty `sequence` [1,0,32], so `max` would produce a
+        // non-empty output from an empty condition and index out of bounds.
+        od[i] = if cd[i] == 0 || ad[i] == 0 || bd[i] == 0 {
+            0
+        } else {
+            cd[i].max(ad[i]).max(bd[i])
+        };
+    }
+    let os = crate::tensor::strides(&od);
+    let cs = crate::tensor::strides(&cd);
+    let as_ = crate::tensor::strides(&ad);
+    let bs = crate::tensor::strides(&bd);
+    let off = |i: usize, d: &[usize], s: &[usize]| -> usize {
+        let mut rem = i;
+        let mut o = 0usize;
+        for k in 0..r {
+            let p = rem / os[k];
+            rem %= os[k];
+            if d[k] != 1 {
+                o += p * s[k];
+            }
+        }
+        o
+    };
+    let cvals = c.ints();
     let dt = if a.dt == b.dt { a.dt } else { Dt::F32 };
     let mut out = T::new(dt, od);
     let n = out.len();
-    let cvals = c.ints();
-    let _ = cv;
+    let (araw, braw) = (a.d.as_slice(), b.d.as_slice());
+    let (av, bv) = (a.f(), b.f());
+    let (adt, bdt) = (a.dt, b.dt);
     match dt {
         Dt::I64 => {
             let o = unsafe { std::slice::from_raw_parts_mut(out.dm().as_mut_ptr() as *mut i64, n) };
             for i in 0..n {
-                o[i] = if cvals[i] != 0 {
-                    av(i) as i64
+                o[i] = if cvals[off(i, &cd, &cs)] != 0 {
+                    val(adt, araw, av, off(i, &ad, &as_)) as i64
                 } else {
-                    bv(i) as i64
+                    val(bdt, braw, bv, off(i, &bd, &bs)) as i64
                 };
             }
         }
         Dt::I32 => {
             let o = unsafe { std::slice::from_raw_parts_mut(out.dm().as_mut_ptr() as *mut i32, n) };
             for i in 0..n {
-                o[i] = if cvals[i] != 0 {
-                    av(i) as i32
+                o[i] = if cvals[off(i, &cd, &cs)] != 0 {
+                    val(adt, araw, av, off(i, &ad, &as_)) as i32
                 } else {
-                    bv(i) as i32
+                    val(bdt, braw, bv, off(i, &bd, &bs)) as i32
                 };
             }
         }
         _ => {
             let o = out.fm();
             for i in 0..n {
-                o[i] = if cvals[i] != 0 { av(i) } else { bv(i) };
+                o[i] = if cvals[off(i, &cd, &cs)] != 0 {
+                    val(adt, araw, av, off(i, &ad, &as_))
+                } else {
+                    val(bdt, braw, bv, off(i, &bd, &bs))
+                };
             }
         }
     }
@@ -729,6 +803,64 @@ pub fn leaky(x: &T, alpha: f32) -> T {
         ov[i] = if v >= 0.0 { v } else { alpha * v };
     }
     out
+}
+
+pub fn elu(x: &T, alpha: f32) -> T {
+    let mut out = T::new(Dt::F32, x.dims.clone());
+    let xv = x.f();
+    let ov = out.fm();
+    for i in 0..ov.len() {
+        let v = xv[i];
+        ov[i] = if v >= 0.0 { v } else { alpha * (v.exp() - 1.0) };
+    }
+    out
+}
+
+/// Round half to even, matching ONNX Runtime's `_mm_round_ps`/`np.round`.
+///
+/// Rust's `f32::round` rounds half away from zero, which differs from ONNX on
+/// exact `.5` ties. `DynamicQuantizeLinear` hits those ties (it produced a
+/// one-unit error in the uint8 output until this was added).
+#[inline]
+pub fn round_half_even(x: f32) -> f32 {
+    let r = x.round();
+    if (x - x.trunc()).abs() == 0.5 && r % 2.0 != 0.0 {
+        r - x.signum()
+    } else {
+        r
+    }
+}
+
+/// ONNX `DynamicQuantizeLinear`: per-tensor asymmetric uint8 quantization.
+///
+/// `scale = (max(0, max(x)) - min(0, min(x))) / 255`,
+/// `zp = clamp(round(-min/scale), 0, 255)`, `q = clamp(round(x/scale) + zp, 0, 255)`.
+/// Returns `(q: u8, scale: f32 scalar, zero_point: u8 scalar)`.
+pub fn dynamic_quantize_linear(x: &T) -> (T, T, T) {
+    let xv = x.f();
+    let mut mn = 0.0f32;
+    let mut mx = 0.0f32;
+    for &v in xv {
+        if v < mn {
+            mn = v;
+        }
+        if v > mx {
+            mx = v;
+        }
+    }
+    let scale = (mx - mn) / 255.0;
+    let scale = if scale > 0.0 { scale } else { 1.0 };
+    let zp = round_half_even(-mn / scale).clamp(0.0, 255.0) as u8;
+    let mut out = T::new(Dt::U8, x.dims.clone());
+    let d = out.dm();
+    for i in 0..xv.len() {
+        d[i] = (round_half_even(xv[i] / scale) + zp as f32).clamp(0.0, 255.0) as u8;
+    }
+    (
+        out,
+        T::from_f32(vec![], vec![scale]),
+        T::from_u8(vec![], vec![zp]),
+    )
 }
 
 pub fn isnan(x: &T) -> T {

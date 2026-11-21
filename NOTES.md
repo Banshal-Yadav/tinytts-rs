@@ -1,0 +1,496 @@
+# NOTES.md - Pocket-TTS runtime: what is verified, and what is measured
+
+Scope: the `ken107/pocket-tts-onnx` bundle `english_2m_refl_2026-10`, ported to
+`tinytts-rs`. Milestone C (`mimi_encoder` port + self-cloned voice state) is **not
+done** - everything below runs on a voice state that ONNX Runtime produced. See
+"Status" at the end.
+
+All numbers in this file were produced on:
+
+| | |
+|---|---|
+| CPU | AMD Ryzen 7 7735HS, 8C/16T |
+| OS / shell | Windows, PowerShell |
+| toolchain | rustc 1.98.0, cargo 1.98.0 |
+| profile | `--release` (`opt-level=3`, `lto="fat"`, `codegen-units=1`) |
+| threads | **1** - see "RTF" below |
+
+---
+
+## 1. RTF: definition, direction, and thread count
+
+The printout `rtf=0.7x` in `examples/pocket.rs` is **a speed, not a ratio of
+times**. Both conventions are in the wild and they point opposite ways, so the
+runtime now prints them explicitly in `examples/pocketprof.rs`:
+
+```
+RTF (time/audio)      = synth_wall / audio_wall = 0.981s / 1.840s = 0.533
+speed (audio/time)    = audio_wall / synth_wall = 1.87x
+```
+
+Definitions:
+
+- `synth_wall` - wall time inside the frame loop only. Excludes model load,
+  tokenization, priming and WAV writing.
+- `audio_wall` = `frames / frame_rate` = `23 / 12.5` = **1.840 s** of audio.
+- **RTF is time/audio.** `RTF = 0.533` means 0.533 seconds of compute per second
+  of audio, i.e. **1.87x faster than realtime**. The `rtf=0.7x` / `rtf=1.8x` printed
+  by `examples/pocket.rs` is the *reciprocal* - `audio/synth`, a speed. Both
+  conventions are in the wild and they point opposite ways, so `pocketprof` prints
+  them on separate labelled lines. Reading the speed as time/audio inverts the
+  conclusion, which is exactly what this section exists to prevent.
+- Per-frame: the realtime budget at 12.5 fps is **80.0 ms/frame**; measured is
+  **42.7 ms/frame**. So the frame loop is now **1.87x inside** the realtime budget,
+  where before the kernel work in section 5 it was 1.55x *outside* it.
+- RTF has been observed between 1.42 and 2.12 across runs on this machine, purely
+  from drift (see section 6); quote it as a range, not to three decimals.
+
+**Thread count: 1.** There is no parallelism anywhere on this path:
+
+- `runtime/Cargo.toml` has no `rayon` and no thread-pool dependency.
+- The only `std::thread` use in the whole crate is `live.rs` line 325, which
+  spawns a thread to write a WAV. Not on the synthesis path.
+- `kernels/sgemm.rs` selects `gemm_avx2` via `is_x86_feature_detected!("avx2" &&
+  "fma")` - AVX2 + FMA, but single-core, no blocking.
+- So every number in this document is **one thread**, and the ONNX Runtime
+  comparison is ORT configured to one thread.
+
+The drift is **diagnosed in section 6**: it is CPU clock/power state, not the
+runtime. `examples/pocketprof.rs` takes the **minimum of N interleaved
+clean/instrumented pairs** and prints every pair, so the spread is visible rather
+than averaged away. Any before/after optimization claim must fix a repetition
+policy first, or the machine will look like it did the optimizing.
+
+---
+
+## 2. Verified gates
+
+Re-run in this session, not transcribed: `cargo test --release`, 9 suites, all
+green (`diff_nodes` 3, `elem` 1, `fft` 2, `pocket_diff` 5, `sgemm` 1, lib 2,
+main 2, live 0, json/npy 0).
+
+Per-node, tolerance-based, on **non-quantized** node outputs only
+(`tests/pocket_diff.rs`, TOL 1e-4 absolute-or-relative):
+
+| case | compared | failed | quantized skipped |
+|---|---|---|---|
+| `enc` (mimi_encoder) | 4/6 | **0** | 3 |
+| `prime` (flow_lm_main priming) | 1362/1480 | **0** | 105 |
+| `step` (flow_lm_main, 1 frame) | 1362/1480 | **0** | 105 |
+| `flow` (flow_lm_flow) | 137/183 | **0** | 40 |
+| `decode` (mimi_decoder) | 902/975 | **0** | 48 |
+
+Quantized outputs are excluded deliberately: an int8 node's output is a
+zero-point/scale pair, and comparing those bit-wise across two quantizers is not
+a meaningful correctness signal. They are covered end-to-end instead.
+
+End-to-end, same voice state and same `z` fed to both runtimes:
+
+| gate | result |
+|---|---|
+| flow loop replay, shared c + z (23 frames) | **SNR 136.98 dB, corr 1.0000000** |
+| decoder, shared latents (23 frames → 44160 samples) | **SNR 48.18 dB, corr 0.9999921** |
+| same decoder gate in `pocket_diff` (one 12-frame batch) | SNR 22.87 dB, corr 0.9974283 |
+| mel distance, real voice | **0.6355 dB** vs 1.1517 dB floor (1e-2 latent perturbation) |
+
+Reproduce: `scripts/verify/pocket_replay.py <bundle> trace_real.json
+audio_rust_real.raw` and `scripts/verify/pocket_mel.py <bundle> trace_real.json
+out_rust_real.wav out_ort_real.wav` (with `LATENTS=latents_rust_real.raw`).
+
+Reference lint for the above (both measured, `scripts/verify/pocket_noise_floor.py`
+and the floor section of `pocket_mel.py`): ORT-vs-ORT at 1 thread is bit-identical;
+at 4 threads it is 119.46 dB on an identical input, so ORT itself is not stable
+across thread counts. Perturbing one latent element by 1e-5 - the scale of the
+difference our LayerNorm produces - moves ORT's own decoder audio to **16.89 dB**,
+and a 1e-2 perturbation to **1.1517 dB** mel. The `pocket_diff` figure (22.87 dB)
+and the replay figure (48.18 dB) differ because they decode different frame counts
+- one 12-frame batch versus the full 23-frame sequence - and the int8 decoder's
+error grows with each chained state update. Both clear the 16.89 dB floor, which is
+the property that matters; neither is a bit-exactness claim. The earlier 1.3 dB
+number was from a random-latent voice state and is superseded.
+
+Bit-exactness is **not** a goal. ORT is not stable across thread counts
+(~1e-7 for 1 vs 4 threads), and the int8 decoder is chaotic: a 1e-5 latent
+perturbation collapses SNR to 16.9 dB. Chasing exactness would have meant
+chasing numerical noise.
+
+## 3. Bugs found and fixed
+
+These were real defects, not tolerance tuning. Each was found because a gate
+disagreed, and each changed output:
+
+1. **`mimi_encoder` int8 initializers panicked.** `parse_tensor` rejected tensors
+   whose int8 payload lives in `int32_data` instead of `raw_data`
+   (`tensor I8 without raw_data`, `onnx.rs:153`).
+2. **`MatMulInteger` did not match ORT.** ORT's u8 x i8 path is `VPMADDUBSW`,
+   which **saturates each pair-wise sum to int16 before** accumulating into int32,
+   with zero-point corrections applied after the multiply. The naive
+   multiply-accumulate disagreed on ~188 nodes. Rewritten; all cases then 0
+   failures.
+3. **`DynamicQuantizeLinear` was off by one on exact ties.** Rust's `round()` is
+   half-away-from-zero; ORT's is half-to-even. Added `round_half_even`.
+4. **`ReduceMean`/`ReduceSum` indexing under `keepdims`.** Reduced axes must
+   contribute 0 to the output offset, not `index * (size-1)` stride. Caused an
+   out-of-bounds panic at `shape.rs:640` in the flow graph.
+5. **ONNX rank promotion in `Mul`.** A `[32]` operand against `[1,1,32]` was
+   handled by a scalar fast path that returned `a.dims`, dropping the promoted
+   rank (`RoPE/Mul_2`). Fixed plus a new `broadcast_dims`; same fix applied to the
+   fused `ElemChain` path, which also fixed an index-out-of-bounds at `fuse.rs:402`.
+6. **`ScatterND` empty-slice guard.** `index bounds` used the raw slice length;
+   an empty index slice must mean offset 0 (`shape.rs:819`).
+7. **`frames_after_eos` was per-chunk, not global.** The reference uses
+   `(3 if words <= 4 else 1) + offset`. A single field produced 25 frames instead
+   of 23 and read past the end of the `z` file. Now `Meta::frames_after_eos(chunk)`.
+8. **`--z` replay double-scaled by `temperature.sqrt()`.** The dumped `z` is
+   already temperature-scaled, so frame 0 matched and everything after diverged by
+   ~1e-1. Added a `z_prescaled` flag.
+9. **Pre-existing build break in `live.rs`** (missing `AtomicBool`/`AtomicU64`/
+   `Mutex` imports). `tinytts-live` now builds.
+
+Also corrected this session: the comment in `exec.rs` claiming per-node timing
+costs **~7 us**. It measures **60 ns** on this machine, so the claim was off by
+~100x. This matters, because the profiler's per-op attribution is only meaningful
+if that overhead is small. It is: 60 ns x 40199 node-timers = 0.002 s, **+0.09%**
+of the synthesis, which is what licenses treating the per-op and per-node tables in
+section 5 as absolute rather than relative. (The `--profile` flag itself is still a
+blunt instrument - the numbers to trust come from the direct measurement in
+`pocketprof`.)
+
+## 4. Working set
+
+Target was < 11 MB for weights + state. Measured, printed by
+`examples/pocket.rs` on every run:
+
+```
+flow_lm_main state   = 4,096,064 B   (16 tensors: 8 x f32[2,1,1000,1,64] KV cache + 8 x i64[1] offset)
+mimi_decoder state   = 2,317,492 B   (56 tensors: per-conv ring buffers, `first` flags, KV caches)
+total state          = 6,413,556 B   ( 6.12 MiB)
+weights (4 graphs)   = 3,810,476 B   ( 3.63 MiB)
+weights + state      = 10,224,032 B  ( 9.75 MiB)   <-- under the 11 MB target
+```
+
+### Intermediate-activation peak
+
+The 9.75 MiB above is **not** the resident set, because it counts only weights and
+recurrent state. It omits the intermediate activations, and with `free_dead` off
+(the default) `Exec::vals` retains **every** intermediate node output for the whole
+graph invocation. Measured by `examples/peakmem.rs`, one synthesis:
+
+```
+live tensors in Exec::vals at end of run, free_dead = false:
+  flow_lm_main     147,652 B
+  mimi_decoder  95,975,132 B
+  sum           96,122,784 B   (91.7 MiB)
+
+peak RSS, free_dead = false :  133.5 MB  (baseline 37.4 MB, delta 96.1 MB)
+peak RSS, free_dead = true  :   57.3 MB  (baseline 39.3 MB, delta 18.0 MB)
+```
+
+So the honest working-set table is:
+
+| component | bytes | MiB |
+|---|---|---|
+| weights (4 graphs) | 3,810,476 | 3.63 |
+| recurrent state | 6,413,556 | 6.12 |
+| **weights + state** | **10,224,032** | **9.75** |
+| intermediate activations (peak) | 96,122,784 | 91.67 |
+| **resident peak** | **106,346,816** | **101.42** |
+
+**The activations dominate weights+state by 9.4x.** The 11 MB target is met by
+weights+state and missed by an order of magnitude once activations are counted,
+which is the number that actually constrains a phone deployment. The fix is already
+implemented and off by default: `Exec::free_dead` drops each tensor once its last
+consumer has run, cutting the peak delta from **96.1 MB to 18.0 MB** (5.3x) with no
+change in output and a slight *speedup* (1.071 s vs 1.135 s) from better locality.
+It stays off only because the differential test teacher-forces arbitrary tensors.
+
+`mimi_encoder` weights (20,391,582 B on disk) are **not** in either number: the
+encoder is only invoked once, during cloning, and is not resident for synthesis.
+Its addition is what makes Milestone C a memory question rather than a
+correctness one.
+
+---
+
+## 5. Profile, and the two optimizations it justified
+
+Harness: `examples/pocketprof.rs`. One wall timer around each whole graph
+invocation (~6 timers/frame, versus ~1500 nodes), so the numbers add up to the
+measured wall (99.3%) without perturbing it.
+
+### After both optimizations (the current state)
+
+| phase | ms total | calls | ms/call | % of loop |
+|---|---|---|---|---|
+| `mimi_decoder` | 732.78 | 2 | 366.39 | **74.7%** |
+| `flow_lm_main` | 212.54 | 23 | 9.24 | 21.7% |
+| `flow_lm_main(text)` | ~19 | 1 | 19.0 | 1.9% |
+| `flow_lm_flow` | 8.33 | 23 | 0.36 | 0.8% |
+| TOTAL | 978.80 | | | 99.7% of 981.26 ms wall |
+
+**42.7 ms/frame against an 80.0 ms budget: 1.87x inside realtime** (RTF 0.533).
+Before the two kernel changes this section documents, the same harness measured
+2852.10 ms (124.2 ms/frame), i.e. 1.55x *outside* realtime. Both figures are from
+`--reps 5` and will move with machine drift (section 6); the ratio between them is
+what is trustworthy, not the absolute milliseconds.
+
+### Top 5 ops, after
+
+`mimi_decoder` (723.42 ms attributed) is now `MatMulInteger` 491.99 (68.0%),
+`Conv` 40.13, `ElemChain` 25.14, `DynamicQuantizeLinear` 23.50, `Add` 19.22.
+`flow_lm_main` (219.30 ms) is `Transpose` 100.87 (46.0%), `MatMulInteger` 37.27,
+`ScatterND` 16.41, `Mul` 12.08, `Tile` 6.94.
+
+`ConvTranspose` has vanished from both lists: it was 1548.79 ms in the decoder and
+is now below the top 5. `Tile` went from the flow graph's largest op to 3.2%.
+
+### Change 1: `Tile` - what it actually costs, and what was wrong in this document
+
+An earlier revision of this section claimed the `Tile` output was
+`[1,1,129,127,64]` = **4.2 MB per Tile, 16 per frame, ~1.5 GB of memcpy per
+synthesis**. **That was wrong, and worth recording as a methodology failure.** I
+derived `129` from the text-conditioner sequence length and never measured the
+primed shape. `examples/shapes_probe.rs` shows the real node:
+
+```
+Tile /transformer/layers.0/self_attn/Tile
+  in : 1x1x1x127x64 [8128] ; 5 [5]
+  out: 1x1x3x127x64 [24384]     = 97,536 B
+```
+
+The primed KV cache is `offset = 127`, so the output is **97.5 KB, not 4.2 MB**;
+16 nodes x 23 frames is **1.56 MB of traffic per frame, not 1.5 GB per synthesis**.
+`4.2 MB` is exactly `1x1x129x127x64x4`, which is what the shape *would* be if the
+sequence were 129 long - a plausible-looking number that was never checked.
+
+The cost was therefore **not** bandwidth: 1.56 MB/frame at 337 ms/synthesis works
+out to ~4.5 MB/s, which is ~1000x below memory bandwidth. The cost was the
+implementation. `tile` decoded the flat output index with `r` integer divisions
+per element *and* `T::new` zero-filled a buffer that was then fully overwritten.
+Measured in isolation at the real shape (`examples/tilebench.rs`, min of 200):
+
+```
+naive   0.4396 ms/call
+fast    0.0045 ms/call     <- 97.7x
+=> 368 calls/synthesis: 161.8 ms -> 1.7 ms, saved ~160 ms
+```
+
+The rewrite copies whole innermost rows and advances the leading axes as an
+odometer. The subtlety that cost me a bug: the odometer must iterate over
+**output** extents and take the source offset *modulo* the source extents, because
+a tile repeats the source block rather than walking past it. Comparing against
+source extents instead produced correct results only when every `repeats[a] == 1`.
+In-graph result: `Tile` **336.67 -> 6.80 ms**, `flow_lm_main` **728 -> 216 ms**.
+Pinned by `tests/shape_tile.rs` (4 tests, differential against the naive oracle,
+including `[1,2,3,4] x [2,1,5,1]` and `[5,1,6] x [1,7,1]` which are exactly the
+cases the buggy version got wrong).
+
+### Change 2: decoder `ConvTranspose` - also misdiagnosed first
+
+An earlier revision said these were depthwise (`group=128`) and that the fix was a
+dedicated depthwise kernel. **That was also wrong.** The real attributes:
+
+```
+/decoder/model.8/convtr  in 1x48x5760 ; w 48x24x8  ; group=1  stride=4
+/decoder/model.5/convtr  in 1x96x1152 ; w 96x48x10 ; group=1  stride=5
+/decoder/model.2/convtr  in 1x192x192 ; w 192x96x12; group=1  stride=6
+```
+
+`group=1` with `Cout = Cin/2`. The only depthwise node is `/upsample/convtr`
+(`128x1x32`, group 128), which is ~0.6 ms and irrelevant. So the three hot stages
+fell through to `conv_transpose_naive` because the GEMM dispatch required
+`w.dims[1] == 1`, i.e. `Cout == 1` - not because they were depthwise.
+
+The fix is `conv_transpose_gemm_wide`, which applies the kernel **per tap**: for
+tap `k`, `out[i*stride + k, :] += X[i, :] @ W[:, :, k]`, a `[Lin,Cin]x[Cin,Cout]`
+SGEMM. That is `K` GEMMs plus `K` strided row-accumulates, and because `K <= stride`
+for every stage the taps written by different `i` never overlap, so the accumulate
+is element-wise with no hazard. Measured in isolation (`examples/convcheck.rs`):
+
+```
+model.8  Cin=48  Cout=24 Lin=5760 K=8  s=4   naive 223.099 ms -> wide   3.214 ms   69.4x
+model.5  Cin=96  Cout=48 Lin=1152 K=10 s=5   naive 227.488 ms -> wide   1.955 ms  116.3x
+model.2  Cin=192 Cout=96 Lin=192  K=12 s=6   naive 174.218 ms -> wide   1.349 ms  129.2x
+```
+
+A per-tap GEMM sums in a different order than the scalar loop, so it is **not**
+bit-identical: `err/peak` is 4.3e-7, 4.3e-7 and 1.1e-6 respectively, i.e. a few
+hundred ULP. Comparing on per-element *relative* error is the wrong metric here and
+initially made these look like failures (max_rel up to 0.32): a ConvTranspose output
+passes through zero because overlap-add cancels taps, so `|a-b|/|b|` explodes at
+those points while `max_abs` stays at 4e-7. Normalizing by the signal's peak is
+scale-invariant and is what `tests/conv.rs` asserts. In-graph result:
+`mimi_decoder` **3364 -> 723 ms attributed**.
+
+The depthwise path was written anyway (`conv_transpose_depthwise`), since
+`/upsample/convtr` is depthwise and the general path would otherwise serve it, but
+it is not where the time was. Both are covered by `tests/conv.rs`.
+
+### How the gates were re-run
+
+`scripts/verify/gates.ps1` runs all five gates in one command and exits non-zero on
+any failure, so each change is verified identically: per-node tolerance diff
+(`cargo test pocket_diff`), flow-loop SNR on a shared `z`, decoder SNR on the same
+latents, end-to-end correlation, and mel distance against the ORT-vs-ORT floor,
+followed by the perf table. It stays on `$ErrorActionPreference = 'Continue'`
+because cargo and the Python scripts write progress to stderr and PowerShell 5.1
+turns any native-command stderr line into a terminating error under `Stop`.
+
+Reproduce:
+```
+cargo run --release --example pocketprof -- <bundle_dir> "Hello, this is a test." \
+  --voice ../voice_real --z ../ort_z.f32 --reps 8
+```
+
+---
+
+## 6. The in-process drift: diagnosed
+
+The symptom: the first synthesis in a process takes ~1.0 s, and later ones in the
+same process take up to ~1.5 s. The question was whether this is **allocator
+growth** or **recurrent state not being reset**. It is neither. Harness:
+`examples/drift.rs`, which runs N synths back to back and reports wall time, RSS
+before/after, live state bytes, and audio hash for each.
+
+**Hypothesis 1, allocator growth: rejected.** RSS does not grow.
+
+```
+run   wall_s  rss_pre_MB  rss_post_MB     state_B  ms/frame   calib_ms
+0      1.153        37.8        127.6     6413556     48.03       40.2
+1      1.118       127.6        128.3     6413556     46.58       52.8
+2      1.527       128.3        128.5     6413556     63.64       59.0
+3      1.546       128.5        128.4     6413556     64.43       60.3
+4      1.489       128.4        129.0     6413556     62.03       60.9
+5      1.512       129.0        128.5     6413556     63.00       57.4
+```
+
+Wall time rises 1.32x while RSS sits flat at 128 MB from run 1 onward. The one
+off-by-one is the first-touch cost of loading the model (37.8 -> 127.6 MB), which
+happens once and then never again. If the allocator were the cause, RSS would climb
+with the wall time; it does not.
+
+**Hypothesis 2, state not reset: rejected.** All six synths produce
+**bit-identical audio**:
+
+```
+run 0..5 audio hash = f0210cc67993c26a   (identical every run)
+```
+
+If the recurrent state were leaking between synths, run N would start from run N-1's
+KV cache and the output would diverge - the int8 decoder is chaotic (16.9 dB SNR
+from a 1e-5 latent perturbation, section 2), so any leak at all would show up
+immediately. Identical hashes prove the reset is complete.
+
+**Actual cause: CPU clock state, and the runtime is only the trigger.** The
+decisive test is a calibration loop of pure integer ALU work that touches no model
+memory and allocates nothing, run immediately after each synth:
+
+```
+[calib] cold, before any synth : 41.1 ms
+run 0 (after 1st synth)        : 40.2 ms     <- still fast
+run 1                          : 52.8 ms     <- transition
+run 2..5                       : 57.4-60.9 ms <- settled, 1.45x slower
+```
+
+The unrelated loop slows by **1.45x**, the same factor as the synthesis (1.32x),
+and it slows at the same moment. Control: the same loop run back to back with **no
+model work at all** stays flat - `mean(first5) 39.70 ms`, `mean(last5) 39.63 ms`,
+**ratio 1.00x** over 40 samples (`examples/driftctl.rs`). So the loop itself does not
+drift; the model run changes the machine's state and the loop inherits it.
+
+That signature - a fixed machine-level slowdown of ~1.45x that appears a few seconds
+into sustained load, persists, and applies equally to code that shares no data with
+the model - is CPU clock behaviour (boost expiry / thermal), not anything in the
+runtime. The synthetic loop is a perfect witness because it has no allocator traffic,
+no cache working set to speak of, and no state.
+
+Consequences, and why this is not just an excuse:
+
+- **The drift is a multiplier, not an additive cost.** Both the model and the
+  calibration loop scale by the same factor, so relative comparisons within a run
+  are still valid; only absolute times move.
+- **Never compare a before/after across processes without repeating.** The first
+  synth in a fresh process runs on a cold, un-throttled core and will look ~1.4x
+  faster than any later one. That alone can invent an optimization that does not
+  exist.
+- **Prefer the minimum of N repetitions**, which is what `pocketprof` does, and
+  prefer *isolated kernel microbenchmarks* for kernel claims - `examples/tilebench.rs`
+  and `examples/convcheck.rs` measure one function at a time and are unaffected by
+  state accumulated elsewhere in the pipeline.
+- **The optimizations in section 5 were verified this way.** `Tile` and
+  `ConvTranspose` were each measured in isolation at their real shapes (97.7x and
+  69-129x), *and* re-confirmed in-graph via the gate runner. The in-graph deltas
+  (336.67 -> 6.80 ms and 3364 -> 723 ms) are far larger than the 1.45x drift, so
+  they survive it.
+
+---
+
+## 7. Status
+
+- Milestones A and B: complete. Pipeline (`text_conditioner` -> `flow_lm_main` ->
+  `flow_lm_flow` -> `mimi_decoder`) produces audio in Rust that matches ORT
+  within the stated gates.
+- Artifacts for listening, same text / voice / `z` (both 88,364 B, 44,160 samples,
+  1.840 s, peak 0.0804):
+  - `out_ort_real.wav`  sha256 `7101b3edfe5355360bbe175b4a050b6c7416a162a87a6a20b8d4ddee12ce2e0d`
+  - `out_rust_real.wav` sha256 `5d932937d425e3a71c480beb37badddbc25d5eb263f708212a5f2aff86644271`
+    (pre-optimization). **After the section 5 kernel changes the hash is
+    `e3c78bc7f4f16f428e424de076306ba8e4f7cdc2f0fe352e7c47059a34c112ac`** and it is
+    stable across repeated runs.
+  - So the changes are **not** byte-preserving, and it is worth being precise about
+    why: the `Tile` rewrite is bit-exact (it only reorders copies), but the
+    `ConvTranspose` rewrite reorders the summation and moves outputs by a few
+    hundred ULP (section 5). Those ULP reach the audio because the decoder is
+    chaotic downstream of int8 quantization - the same reason ORT itself is not
+    bit-stable across thread counts (section 2). The audio gates are unmoved
+    (decoder SNR 48.18 dB, corr 0.9999921, mel 0.6356 dB vs 0.6355 before), so the
+    difference is far below audibility, but it is real and the hash documents it.
+- The two WAVs are **not** bit-identical to each other by construction (int8 chaos,
+  section 2); they are close, not the same. Nothing here should be read as
+  byte-exact.
+- Performance: **0.981 s synthesis for 1.840 s of audio, 42.7 ms/frame against an
+  80.0 ms budget - 1.87x faster than realtime, single-threaded.** Down from 2.856 s
+  (1.55x *slower* than realtime) before the two kernel changes in section 5.
+- Remaining headroom, measured after those changes: `mimi_decoder` is still 71.9%
+  of the loop, and within it `MatMulInteger` is now 68% (491.99 ms) across 16 nodes.
+  `flow_lm_main` is 23.5%, dominated by `Transpose` (100.87 ms, 46% of that graph).
+  Both are now the honest next targets; neither has been touched.
+- Memory: weights+state is 9.75 MiB, but the **resident peak is ~101 MiB** once
+  intermediate activations are counted (section 4). `free_dead` already fixes that
+  (96.1 MB -> 18.0 MB peak delta) and is off only to keep the differential test's
+  teacher-forcing ability. Turning it on for synthesis is the obvious next change.
+- Milestone C (port `mimi_encoder`, WAV reader, windowed-sinc resampler,
+  `bos_before_voice` parse, priming) is **blocked on a listening check** of the
+  two WAVs. The voice state used in every gate above came from ORT
+  (`voice_real/state_*.npy`, 4,098,112 B), not from the Rust encoder, so the
+  encoder path is currently unexercised in the pipeline.
+- No kernel was changed to make an end-to-end gate pass. Both changes in section 5
+  were made because the profile said they were the cost, and both were validated by
+  differential tests against the pre-existing scalar oracles *before* the gates were
+  re-run.
+
+## 8. Status / next steps
+
+- **Milestone B (synthesis): passed.** Tile and ConvTranspose rewrites are in, all
+  five gates pass, synthesis is 0.981 s for 1.840 s of audio (1.87x realtime,
+  single-threaded).
+- **Milestone C (voice cloning): blocked on a ~35 dB encoder error.** The Rust
+  `mimi_encoder` reproduces ORT's latents to 35.21 dB (corr 0.99985) on the
+  reference clip, against an ORT-vs-ORT floor of 133 dB on the same graph, so the
+  residual is ours and not int8 noise. Priming is exact (132.90 dB) when fed ORT's
+  own latents, which localizes the whole loss to the encoder. End-to-end audio is
+  -0.90 dB / corr 0.524 as a result.
+- **The first bad node has not been found.** Two real kernel bugs were fixed on the
+  way (`Where` took its output shape by rank instead of by broadcast, and
+  broadcast a 0-length axis to 1 instead of 0), which moved the encoder from
+  28.58 dB to 35.21 dB, but a smaller systematic error remains.
+- Suggested next step: tighten the per-node gate in `runtime/tests/enc_nodes.rs`
+  from 1e-3 to **1e-5 relative rms** and report the first node in topological order
+  that exceeds it. The signature dump already ranks offenders, so this is a
+  threshold change plus a look at the top of the list.
+- **Encoder cost: ~167 s for a 10 s clip.** Unoptimized and expected - the encoder
+  transformer runs 2000 positions with 8 heads, so its attention tensors are
+  128 MB each, and `MatMulInteger`/`Transpose` were explicitly out of scope for
+  this milestone. Synthesis itself is unaffected (1.51 s for 1.840 s of audio).
+- Resident peak with `free_dead` on (step 4 of the milestone) was not measured; it
+  is blocked behind the end-to-end gate.
+

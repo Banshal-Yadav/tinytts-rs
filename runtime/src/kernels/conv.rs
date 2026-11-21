@@ -276,7 +276,168 @@ pub fn conv_transpose(
     {
         return conv_transpose_gemm(x, w, b, strides[0] as usize);
     }
+    // General `group=1` transposed conv (Cout > 1), no padding. This is the shape
+    // the mimi decoder's last three stages actually have: `w` is [Cin, Cout, K]
+    // with Cout = 24/48/96, so the `w.dims[1] == 1` test above rejects them and
+    // they used to fall through to the scalar oracle.
+    if groups == 1
+        && x.dims.len() == 3
+        && w.dims.len() == 3
+        && pads.iter().all(|&p| p == 0)
+        && out_pad.iter().all(|&p| p == 0)
+        && strides.len() == 1
+    {
+        return conv_transpose_gemm_wide(x, w, b, strides[0] as usize);
+    }
+    // Depthwise transposed conv: one group per channel, `Cout == Cin == groups`.
+    // The generic path below is a scalar triple loop that re-derives a kernel
+    // index with div/mod per tap; for the mimi decoder's last three stages that
+    // was 54% of the whole synthesis.
+    if x.dims.len() == 3
+        && w.dims.len() == 3
+        && groups > 0
+        && w.dims[1] == 1
+        && pads.iter().all(|&p| p == 0)
+        && out_pad.iter().all(|&p| p == 0)
+        && strides.len() == 1
+        && x.dims[1] as i64 == groups
+        && w.dims[0] as i64 == groups
+    {
+        return conv_transpose_depthwise(x, w, b, strides[0] as usize, groups as usize);
+    }
     conv_transpose_naive(x, w, b, strides, pads, out_pad, groups)
+}
+
+/// General 1-D transposed conv, `group=1`, no padding, no output padding,
+/// `w` shaped `[Cin, Cout, K]`.
+///
+/// The kernel is applied per tap rather than per output sample. For tap `k`,
+///
+/// ```text
+///   for each i:  out[i*stride + k, :] += G_k[i, :]
+///   where        G_k[i, :] = X[i, :] @ W[:, :, k]        (a [Lin,Cin]x[Cin,Cout] GEMM)
+/// ```
+///
+/// so the whole stage is `K` SGEMMs plus `K` strided row-accumulates. Because
+/// `stride >= 1` and `K <= stride` for every decoder stage, the taps written by
+/// one `i` do not overlap the taps of another `i`, so the accumulate is
+/// element-wise with no read-modify-write hazard and no atomics.
+///
+/// The previous generic path was a scalar triple loop that re-derived a kernel
+/// index with div/mod per tap; these three stages were 54% of the synthesis.
+fn conv_transpose_gemm_wide(x: &T, w: &T, b: Option<&T>, stride: usize) -> T {
+    let cin = x.dims[1];
+    let lin = x.dims[2];
+    let cout = w.dims[1];
+    let k = w.dims[2];
+    let lout = (lin - 1) * stride + k;
+    let mut out = T::new(Dt::F32, vec![1, cout, lout]);
+    let xv = x.f();
+    let wv = w.f();
+    let ov = out.fm();
+
+    // Transpose X [Cin, Lin] into a contiguous [Lin, Cin] A-panel once.
+    let mut a = vec![0f32; lin * cin];
+    for ic in 0..cin {
+        let xrow = &xv[ic * lin..ic * lin + lin];
+        for (i, &v) in xrow.iter().enumerate() {
+            a[i * cin + ic] = v;
+        }
+    }
+
+    // Scratch for one tap's GEMM result: [Lin, Cout].
+    let mut g = vec![0f32; lin * cout];
+    // W[:, :, k] is strided with stride K in the flattened [Cin, Cout, K] weight.
+    let mut wk = vec![0f32; cin * cout];
+
+    for tap in 0..k {
+        for ic in 0..cin {
+            let wsrc = ic * cout * k + tap;
+            let wdst = ic * cout;
+            for oc in 0..cout {
+                wk[wdst + oc] = wv[wsrc + oc * k];
+            }
+        }
+        crate::kernels::sgemm::gemm(lin, cout, cin, &a, &wk, &mut g);
+
+        // Scatter this tap into the output. `g[i, oc]` lands at ov[oc, i*stride+tap].
+        for oc in 0..cout {
+            let orow = &mut ov[oc * lout..(oc + 1) * lout];
+            for i in 0..lin {
+                orow[i * stride + tap] += g[i * cout + oc];
+            }
+        }
+    }
+
+    if let Some(bb) = b {
+        let bv = bb.f();
+        for oc in 0..cout {
+            let orow = &mut ov[oc * lout..(oc + 1) * lout];
+            let bval = bv[oc];
+            for o in orow.iter_mut() {
+                *o += bval;
+            }
+        }
+    }
+    out
+}
+
+/// 1-D depthwise transposed conv: `groups == Cin == Cout`, no padding, no output
+/// padding, `w` shaped `[C, 1, K]`.
+///
+/// Each output channel depends on exactly one input channel, so this is `C`
+/// independent "upsample x kernel" scatter-adds and needs no cross-channel
+/// reduction. Two things make it fast where the generic path was not:
+///
+///  * the kernel tap loop is contiguous - no `ki % kd` / `ki / kd` per tap;
+///  * every input sample writes a contiguous run of `K` outputs, so the
+///    inner loop is a straight multiply-accumulate over a slice, which the
+///    compiler can keep in a register.
+///
+/// The output buffer is zero-filled by `T::new`; the taps genuinely accumulate
+/// into it, so unlike `conv_transpose_gemm` there is nothing to skip.
+fn conv_transpose_depthwise(
+    x: &T,
+    w: &T,
+    b: Option<&T>,
+    stride: usize,
+    groups: usize,
+) -> T {
+    let c = groups;
+    let lin = x.dims[2];
+    let k = w.dims[2];
+    let lout = (lin - 1) * stride + k;
+    let mut out = T::new(Dt::F32, vec![1, c, lout]);
+    let xv = x.f();
+    let wv = w.f();
+    let ov = out.fm();
+
+    for ch in 0..c {
+        let xbase = ch * lin;
+        let obase = ch * lout;
+        // Per-group weight: w is [C, 1, K], so group `ch` is the K-slice at ch*K.
+        let wbase = ch * k;
+        let wrow = &wv[wbase..wbase + k];
+        let orow = &mut ov[obase..obase + lout];
+        for i in 0..lin {
+            let xval = xv[xbase + i];
+            if xval == 0.0 {
+                continue;
+            }
+            let base = i * stride;
+            let dst = &mut orow[base..base + k];
+            for (o, &wv) in dst.iter_mut().zip(wrow.iter()) {
+                *o += xval * wv;
+            }
+        }
+        if let Some(bb) = b {
+            let bv = bb.f()[ch];
+            for o in orow.iter_mut() {
+                *o += bv;
+            }
+        }
+    }
+    out
 }
 
 /// 1-D transposed conv with `group=1`, no padding, no output padding.

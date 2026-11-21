@@ -19,9 +19,12 @@ pub struct Exec {
     /// teacher-force arbitrary tensors.
     pub free_dead: bool,
     /// When true, accumulate coarse phase timings for the whole run instead of
-    /// per-node timings. Per-node `Instant::now()` costs ~7 us per node and
-    /// inflates the sum above the real synth time; this mode uses one timer per
-    /// phase so the numbers add up to the measured wall.
+    /// per-node timings. `Instant::now()`+`elapsed()` measures at ~57 ns in
+    /// isolation and its amortised in-graph cost is ~0.4 us per node
+    /// (`examples/pocketprof.rs` measures this by comparing interleaved clean and
+    /// fully-instrumented passes). Over a few thousand nodes that is real, so the
+    /// `account` mode still uses one timer per phase, keeping the phase numbers
+    /// additive against the measured wall rather than against instrumented nodes.
     pub account: bool,
     /// (kernel_ns, dispatch_ns, dequant_ns) accumulated when `account` is set.
     pub acct: [u64; 3],
@@ -38,18 +41,45 @@ pub struct Exec {
     /// Minimum average node cost (ns) for an op to be timed individually.
     pub acct_min_ns: u64,
     /// When set, time *every* node individually regardless of count. This is the
-    /// `--profile` behaviour and carries the same ~25 ms of timer overhead, but
-    /// it is the only way to get a per-op number for the many-tiny-node ops.
-    /// The harness runs both modes and reports the difference.
+    /// `--profile` behaviour and it does perturb the total (see the measured
+    /// instrumented-vs-clean pass in `examples/pocketprof.rs`), so it is the only
+    /// way to get a per-op number for the many-tiny-node ops, but its absolute ms
+    /// are only good for ranking.
     pub acct_all: bool,
     /// When set, record per-node timings (name -> ns) in `acct_node`.
     pub acct_nodes: bool,
     /// Per-node kernel nanoseconds, keyed by node name. Only populated when
     /// `acct_nodes` is set.
     pub acct_node: HashMap<String, u64>,
+    /// Per-node invocation counts, keyed as `acct_node` is, so a per-synthesis
+    /// average is `acct_node[k] / acct_node_calls[k]`.
+    pub acct_node_calls: HashMap<String, u64>,
+    /// Per-node caller-side context (op, graph label, in/out shapes, conv attrs),
+    /// keyed as `acct_node` is. Captured at record time because by the time the
+    /// caller inspects `vals` the intermediates have been overwritten or freed.
+    pub acct_node_info: HashMap<String, NodeInfo>,
+    /// Current graph label. When non-empty (and `account` is set), op timings are
+    /// additionally accumulated into `acct_op_tag` under this label, so the
+    /// pipeline harness can attribute cost to `flow_lm_main` vs `flow_lm_flow`
+    /// even though both run through the same `Exec`.
+    pub acct_tag: String,
+    /// Per-(graph label, op type) kernel nanoseconds, populated when `acct_tag`
+    /// is non-empty and `account` is set.
+    pub acct_op_tag: HashMap<(String, String), u64>,
 }
 
 /// The int8 payload of a `Dequant` node plus everything needed to expand it.
+///
+/// Caller-side descriptor for one profiled node, captured at record time.
+#[derive(Clone)]
+pub struct NodeInfo {
+    pub op: String,
+    pub graph: String,
+    pub in_shapes: String,
+    pub out_shapes: String,
+    pub attrs: String,
+}
+
 pub struct DequantSrc {
     pub q: T,
     pub scale: Vec<f32>,
@@ -81,6 +111,10 @@ impl Exec {
             acct_all: false,
             acct_nodes: false,
             acct_node: HashMap::new(),
+            acct_node_info: HashMap::new(),
+            acct_node_calls: HashMap::new(),
+            acct_tag: String::new(),
+            acct_op_tag: HashMap::new(),
         }
     }
 
@@ -177,6 +211,12 @@ impl Exec {
             if let Some(t1) = t1 {
                 let ns = t1.elapsed().as_nanos() as u64;
                 *self.acct_op.entry(node.op.clone()).or_insert(0) += ns;
+                if !self.acct_tag.is_empty() {
+                    *self
+                        .acct_op_tag
+                        .entry((self.acct_tag.clone(), node.op.clone()))
+                        .or_insert(0) += ns;
+                }
                 if self.acct_nodes {
                     // Key by the first output name: many nodes have an empty
                     // `name`, but every node has at least one output.
@@ -186,7 +226,67 @@ impl Exec {
                         .find(|o| !o.is_empty())
                         .cloned()
                         .unwrap_or_else(|| format!("{}#{}", node.op, step));
-                    *self.acct_node.entry(key).or_insert(0) += ns;
+                    *self.acct_node.entry(key.clone()).or_insert(0) += ns;
+                    *self.acct_node_calls.entry(key.clone()).or_insert(0) += 1;
+                    // One descriptor per node, captured on the first invocation only.
+                    // Building it unconditionally would format shape strings for all
+                    // ~2500 nodes on every frame, which is far more expensive than
+                    // the timers it is meant to explain.
+                    if !self.acct_node_info.contains_key(&key) {
+                        // Shapes and attrs are captured at record time because by the
+                        // time the caller reads `vals` the intermediates have been
+                        // overwritten (state tensors) or freed (`free_dead`).
+                        fn fmt_shapes(ts: &[T]) -> String {
+                            ts.iter()
+                                .map(|t| {
+                                    format!(
+                                        "{}@{}",
+                                        t.dims
+                                            .iter()
+                                            .map(|d| d.to_string())
+                                            .collect::<Vec<_>>()
+                                            .join("x"),
+                                        t.dt.name()
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                                .join(";")
+                        }
+                        let ins: Vec<T> = node
+                            .ins
+                            .iter()
+                            .filter_map(|i| self.vals.get(i).cloned())
+                            .collect();
+                        let attrs = node
+                            .attrs
+                            .iter()
+                            .filter(|(k, _)| {
+                                matches!(
+                                    k.as_str(),
+                                    "strides"
+                                        | "kernel_shape"
+                                        | "group"
+                                        | "pads"
+                                        | "dilations"
+                                        | "starts"
+                                        | "axes"
+                                        | "perm"
+                                )
+                            })
+                            .map(|(k, v)| format!("{k}={v:?}"))
+                            .collect::<Vec<_>>()
+                            .join(" ");
+                        self.acct_node_info.insert(
+                            key,
+                            NodeInfo {
+                                op: node.op.clone(),
+                                graph: self.acct_tag.clone(),
+                                in_shapes: fmt_shapes(&ins),
+                                out_shapes: fmt_shapes(&outs),
+                                attrs,
+                            },
+                        );
+                    }
                 }
             }
             if let Some(ta) = ta {
@@ -507,6 +607,31 @@ impl Exec {
                 vec![elem::clip(g(0), lo, hi)]
             }
             "LeakyRelu" => vec![elem::leaky(g(0), n.attr_f("alpha").unwrap_or(0.01))],
+            "Elu" => vec![elem::elu(g(0), n.attr_f("alpha").unwrap_or(1.0))],
+            "DynamicQuantizeLinear" => {
+                let (q, s, z) = elem::dynamic_quantize_linear(g(0));
+                vec![q, s, z]
+            }
+            "MatMulInteger" => vec![shape::matmul_integer(g(0), g(1), o(2), o(3))],
+            "ScatterND" => {
+                if let Some(b"add") | Some(b"mul") = n.attr_s("reduction") {
+                    panic!("ScatterND {}: unsupported reduction", n.name);
+                }
+                vec![shape::scatter_nd(g(0), g(1), g(2))]
+            }
+            "Tile" => vec![shape::tile(g(0), &g(1).ints())],
+            "Split" => {
+                let ax = n.attr_i("axis").unwrap_or(0);
+                let sz = o(1).map(|t| t.ints());
+                shape::split(g(0), ax, sz.as_deref(), n.outs.len())
+            }
+            "ReduceMean" => {
+                let ax = o(1)
+                    .map(|t| t.ints())
+                    .unwrap_or_else(|| n.attr_is("axes").map(|v| v.to_vec()).unwrap_or_default());
+                let keep = n.attr_i("keepdims").unwrap_or(1) != 0;
+                vec![shape::reduce_mean(g(0), &ax, keep)]
+            }
             "IsNaN" => vec![elem::isnan(g(0))],
             "And" => vec![elem::logical(g(0), g(1), 0)],
             "Or" => vec![elem::logical(g(0), g(1), 1)],

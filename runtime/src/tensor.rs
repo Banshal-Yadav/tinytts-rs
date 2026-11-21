@@ -92,6 +92,13 @@ impl T {
             d: Arc::new(align_bytes(&bytes)),
         }
     }
+    pub fn from_u8(dims: Vec<usize>, v: Vec<u8>) -> T {
+        T {
+            dt: Dt::U8,
+            dims,
+            d: Arc::new(align_bytes(&v)),
+        }
+    }
     #[inline]
     pub fn len(&self) -> usize {
         self.dims.iter().product()
@@ -115,6 +122,10 @@ impl T {
     #[inline]
     pub fn i8s(&self) -> &[i8] {
         unsafe { std::slice::from_raw_parts(self.d.as_ptr() as *const i8, self.d.len()) }
+    }
+    #[inline]
+    pub fn u8s(&self) -> &[u8] {
+        &self.d
     }
     #[inline]
     pub fn i64s(&self) -> &[i64] {
