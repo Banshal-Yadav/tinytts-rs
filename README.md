@@ -23,11 +23,17 @@ runs in 46 MB instead of 226, and needs nothing but a Rust compiler.
 
 | file | size | what |
 |---|---:|---|
-| `tinytts` binary | **587 KB** | the runtime, statically linked, no dependencies |
+| `tinytts` binary | **759 KB** | the runtime, statically linked, no dependencies |
 | `paradee_int8.onnx` | **8.1 MB** | the model, downloaded from Hugging Face |
 
-**8.6 MB total** - smaller than one MP3. No Python, no ONNX Runtime, no DLLs,
-no config. Copy both files to any x86-64 machine and it synthesizes from phoneme ids.
+**8.8 MB total** - smaller than one MP3. No Python, no ONNX Runtime, no config.
+Copy both files to any x86-64 machine and it synthesizes from phoneme ids.
+
+The dynamic dependencies are `KERNEL32` and `ntdll`, both part of Windows. The C
+runtime is linked statically (`+crt-static`, set in `.cargo/config.toml`), so there
+is no `VCRUNTIME140.dll` to install first; that flag costs 165 KB and is the
+difference between "runs anywhere" and "runs where the Visual C++ runtime already
+is". Check it with any PE inspector: `dumpbin /dependents tinytts.exe`.
 
 No Rust? Grab the prebuilt Windows binary from
 [Releases](https://github.com/Banshal-Yadav/tinytts-rs/releases) (272 KB zip).
@@ -51,11 +57,56 @@ a **12 ms** load. Full machine specs and methodology below.
 
 Regenerate with `python scripts/user/gen_audio.py`.
 
+## Engineering decisions
+
+The numbers above came from measurements, and several of them replaced earlier
+claims that were wrong. That record is the most useful part of this repository for
+a reviewer, so it is summarized here and written up in full in
+[`docs/DECISIONS.md`](docs/DECISIONS.md).
+
+Each entry is hypothesis, measurement, outcome:
+
+- **A transpose optimization that measured 6.4x and did nothing.** A new blocked
+  transpose kernel beat the old one 6.4x in a microbenchmark. An interleaved A/B
+  of the real binary showed 0.99x. The hot in-graph node is `[1,N,1,64]` with
+  permutation `[0,2,1,3]`, where one axis has extent 1, so the permutation is a
+  row copy and the tiled kernel never runs. The microbenchmark was right about the
+  kernel and wrong about the workload. Fixing the actual case took `Transpose` from
+  83.9 ms to 8.3 ms.
+- **A plausible number nobody checked.** A documentation revision claimed the hot
+  `Tile` node moved 4.2 MB per call and 1.5 GB per synthesis. The real output is
+  97.5 KB, about 1000x below memory bandwidth, so the cost could not be bandwidth.
+  It was the implementation: a division per element and a zero-fill of a buffer
+  that was then overwritten. Rewritten, `Tile` went 336.67 ms to 6.80 ms.
+- **A 1.96x speedup that was really 1.37x.** Absolute milliseconds on this laptop
+  drift over 20% between sessions; an unmodified binary once measured 7.4 s and
+  11.2 s in two sessions. Speed claims now come only from an interleaved A/B in a
+  single session. Applying that rule to my own earlier work cut the reported
+  encoder win from 1.96x to 1.37x, and the README carried the smaller number.
+- **An optimization that was correct and made things worse.** Retrying a chunk
+  when the model fails to emit its end-of-speech frame fired exactly as designed
+  and cost 2 to 3x, because the retry also failed. Reverted. A cheaper version
+  that tried to predict the failure from one probe frame does not predict it:
+  probe readings of -2.53 succeeded 0/3 times and +0.66 failed 3/3. Reverted, with
+  the numbers kept so it is not rebuilt.
+- **What the gates cannot tell you.** Every test here answers "does our arithmetic
+  match ONNX Runtime". When the cloned audio was called robotic, the useful
+  evidence was a control: ONNX Runtime's own output was judged similar and not
+  much better, and nudging ORT's voice state by 1e-7 moves ORT as far from itself
+  (corr 0.778) as this runtime sits from it (corr 0.742). The ceiling is the
+  model, and correlation is not a naturalness metric. That is stated rather than
+  papered over.
+
+Rejected work is recorded too: a chunked `/head` that produced the right length
+and the wrong waveform, a `HashMap` dispatch rewrite that measured 2.9% of
+synthesis before any code was written, and an LSTM input-projection precompute
+that failed and whose patch was reverted unsaved.
+
 ## Input is phoneme ids, not text
 
-The model takes **phoneme token ids**, not characters or words. There is no
-tokenizer in this repository and no text front end: grapheme-to-phoneme is a
-separate problem, and the model was trained on one specific phonemizer's output.
+The model takes **phoneme token ids**, not characters or words. Grapheme-to-phoneme
+is a separate problem, and the model was trained on one specific phonemizer's
+output. That front end is provided as a separate crate (see the next section).
 
 The ids must follow the [misaki](https://github.com/hexgrad/misaki) convention,
 because that is what the model saw in training. `vocab.txt` lists the 114 IPA
@@ -75,16 +126,17 @@ or eSpeak phonemes produces wrong audio, not an error.
 
 ## G2P front-end (Rust)
 
-This repository includes a **G2P CLI** that converts English text directly to token IDs:
+A second crate, `tinytts-g2p`, converts English text directly to token IDs with no
+Python and no external crate (the pronunciation lexicon is embedded static data):
 
 ```bash
-# English → token IDs (for TinyTTS)
+# English to token IDs (for TinyTTS)
 g2p/target/release/g2p.exe --ids "Hello there."
-# → 0 50 83 54 156 31 16 81 156 86 123 4 0
+# -> 0 50 83 54 156 31 16 81 156 86 123 4 0
 
-# English → phonemes (for reference)
+# English to phonemes (for reference)
 g2p/target/release/g2p.exe "Hello there."
-# → həlˈO ðˈɛɹ.
+# -> həlˈO ðˈɛɹ.
 ```
 
 The `tinytts_g2p` crate exposes a public API:
@@ -143,7 +195,8 @@ Type sentences, press Enter, hear audio immediately. Ctrl+C to quit.
 
 See [`LIVE.md`](LIVE.md) for full documentation, options, and architecture.
 
-The core `tinytts` binary remains **587 KB** with no dependencies. `tinytts-live` is a separate binary that adds `cpal` + `winapi` + `tinytts-g2p` for the streaming CLI use case.
+`tinytts-live` is a separate binary (15 MB) that adds `cpal` + `winapi` for audio
+output. The core `tinytts` binary stays at 759 KB and depends on neither.
 
 ## Voice cloning (separate model)
 
@@ -303,21 +356,38 @@ See `MODEL.md` for the source, license and attribution.
 
 ## Build and run
 
-`tinytts-g2p` embeds its pronunciation lexicon as a build artifact, so on a fresh
-clone generate it once before the first build:
+One clone, one command. `runtime` and `g2p` form a workspace, and the G2P lexicon
+that `tinytts-g2p` embeds with `include_bytes!` is committed, so a fresh clone
+compiles with no generator step and no Python:
 
 ```bash
-python g2p/gen_lexicon.py g2p/src/lexicon.bin   # 15 MB, needs misaki + g2p/cmudict.dict
+git clone https://github.com/Banshal-Yadav/tinytts-rs.git
+cd tinytts-rs
+cargo build --release
+cargo test --release --workspace
 ```
 
-Then:
+Run it (the model is a separate download, see above):
 
 ```bash
 cd runtime
-cargo build --release
 ./target/release/tinytts ../paradee_int8.onnx 0 16 43 44 45 16 4 0
 # Windows (PowerShell):
 .\target\release\tinytts.exe ..\paradee_int8.onnx 0 16 43 44 45 16 4 0
+```
+
+Or text in, audio out, through the G2P crate:
+
+```bash
+cd runtime
+.\target\release\tinytts-live.exe ..\paradee_int8.onnx
+```
+
+Regenerating the lexicon (only needed if you change the sources) wants
+`pip install misaki==0.9.4` plus a 3.4 MB CMUdict download:
+
+```bash
+python g2p/gen_lexicon.py g2p/src/lexicon.bin
 ```
 
 The trailing numbers are phoneme token ids (see above). The model takes
@@ -375,7 +445,6 @@ Plus four fused ops the graph rewriter creates: `Dequant`, `ElemChain`,
   ARM hardware, and would use the scalar fallback.
 - **One model.** The op set, the fusion patterns and the FFT replacement are all
   specific to this graph. It is not a general ONNX runtime.
-- **Phoneme ids in, not text.** No tokenizer or grapheme-to-phoneme front end.
 - **Windows memory reporting.** RSS is read through `K32GetProcessMemoryInfo`;
   on other platforms the runtime reports 0.
 - **English only**, one voice, American pronunciation. The voice is baked into
@@ -387,11 +456,12 @@ Plus four fused ops the graph rewriter creates: `Dequant`, `ElemChain`,
 
 - Loads in **12 ms**, not 610 ms (50x faster than ONNX Runtime)
 - **46 MB** peak memory, not 226 MB
-- **587 KB** static binary, no dependencies, no DLLs
-- **8.6 MB** total: binary + model, smaller than one MP3
+- **759 KB** static binary, no dependencies, no DLLs to install
+- **8.8 MB** total: binary + model, smaller than one MP3
 - **9-14x realtime** on a single laptop core, faster than you can listen
 - **about 20x faster** and **9x smaller** than the naive first version
 - Chunked streaming: first audio in **370 ms** on a 30 s paragraph
+- G2P included: text in, audio out, no Python and no external crate
 
 ## Tests
 
@@ -411,8 +481,11 @@ cd runtime
 cargo test --release
 ```
 
-17 suites, 38 tests. Voice cloning adds its own gates, including the one that
-pins the frame loop:
+**88 tests** (`cargo test --release --workspace`): 38 in `tinytts-g2p`, and 50 in
+`tinytts-rs` (4 unit tests plus 46 integration tests across 14 suites).
+
+The Pocket-TTS suites need golden tensors too, but skip cleanly (with a message
+naming the missing file) when the bundle is absent, so a bare clone stays green:
 
 ```
 cargo test --release --test chunker      # text splitter vs the reference port
@@ -423,8 +496,8 @@ cargo test --release --test pocket_diff  # 5-graph per-node differential
 cargo test --release --test mmint        # AVX2 int8 matmul vs scalar oracle
 ```
 
-Those skip with an explanatory message when `pocket_bundle/` is absent, so a
-bare clone stays green.
+The cloner itself is `cargo run --release --example pocket`; the suites listed in
+`Gates` in `scripts/README.md` cover it.
 
 ## Credits
 

@@ -75,12 +75,18 @@ docs/benchmark.json
 AGENTS.md
 
 # Internal engineering docs (optimization log, benchmark tables, research
-# notes, testing harness). Kept local, not published.
-docs/
+# notes, testing harness). Kept local, not published. docs/DECISIONS.md is the
+# exception: it is the published record of what was measured and what was wrong,
+# so it is negated below.
+docs/*
+!docs/DECISIONS.md
 
-# tinytts-g2p embedded lexicon (12.8 MB, generated). Regenerate with:
+# tinytts-g2p embeds its pronunciation lexicon with include_bytes!, so this file
+# is committed: without it the crate does not compile and the runtime cannot be
+# built from a clone. It is generated data (15 MB) whose sources are Apache-2.0
+# (misaki) and the BSD-style CMUdict; attribution is in g2p/THIRD_PARTY_NOTICES.md.
+# Regenerate with:
 #   python g2p/gen_lexicon.py g2p/src/lexicon.bin
-g2p/src/lexicon.bin
 
 # CMUdict source for the lexicon generator and the reference (3.4 MB,
 # re-downloadable). Fetch:
@@ -90,7 +96,11 @@ g2p/cmudict.dict
 g2p/reference/cmudict.dict
 
 # Text inputs and samples not part of the repo.
-text/
+# text/long_text.txt is tracked (it is the input named in the README), so the
+# rest of text/ is excluded by pattern rather than by directory.
+text/*.txt
+!text/long_text.txt
+text/probes/
 g2p/dev/
 g2p/target/
 

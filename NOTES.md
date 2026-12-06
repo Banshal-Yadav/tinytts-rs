@@ -93,9 +93,19 @@ End-to-end, same voice state and same `z` fed to both runtimes:
 | same decoder gate in `pocket_diff` (one 12-frame batch) | SNR 22.87 dB, corr 0.9974283 |
 | mel distance, real voice | **0.6355 dB** vs 1.1517 dB floor (1e-2 latent perturbation) |
 
-Reproduce: `scripts/verify/pocket_replay.py <bundle> trace_real.json
-audio_rust_real.raw` and `scripts/verify/pocket_mel.py <bundle> trace_real.json
-out_rust_real.wav out_ort_real.wav` (with `LATENTS=latents_rust_real.raw`).
+Reproduce: dump the trace first (the file is a scratch artifact and is not in
+this repository):
+
+```
+TRACE_OUT=trace_real.json \
+  runtime/target/release/examples/pocket.exe <bundle> "Hello, this is a test." \
+  out_rust_real.wav --voice voice_real
+python scripts/verify/pocket_replay.py <bundle> trace_real.json audio_rust_real.raw
+python scripts/verify/pocket_mel.py <bundle> trace_real.json out_rust_real.wav out_ort_real.wav
+```
+
+`pocket_mel.py` also needs the ONNX Runtime audio for the same trace, written by
+`scripts/verify/pocket_ort_wav.py` (`LATENTS=latents_rust_real.raw`).
 
 Reference lint for the above (both measured, `scripts/verify/pocket_noise_floor.py`
 and the floor section of `pocket_mel.py`): ORT-vs-ORT at 1 thread is bit-identical;
@@ -431,22 +441,15 @@ Consequences, and why this is not just an excuse:
   within the stated gates.
 - Artifacts for listening, same text / voice / `z` (both 88,364 B, 44,160 samples,
   1.840 s, peak 0.0804):
-  - `out_ort_real.wav`  sha256 `7101b3edfe5355360bbe175b4a050b6c7416a162a87a6a20b8d4ddee12ce2e0d`
-  - `out_rust_real.wav` sha256 `5d932937d425e3a71c480beb37badddbc25d5eb263f708212a5f2aff86644271`
-    (pre-optimization). **After the section 5 kernel changes the hash is
-    `e3c78bc7f4f16f428e424de076306ba8e4f7cdc2f0fe352e7c47059a34c112ac`** and it is
-    stable across repeated runs.
-  - So the changes are **not** byte-preserving, and it is worth being precise about
-    why: the `Tile` rewrite is bit-exact (it only reorders copies), but the
+  - Both WAVs are scratch outputs of the gate run above and are not committed.
+  - So the kernel changes are **not** byte-preserving, and it is worth being precise
+    about why: the `Tile` rewrite is bit-exact (it only reorders copies), but the
     `ConvTranspose` rewrite reorders the summation and moves outputs by a few
     hundred ULP (section 5). Those ULP reach the audio because the decoder is
     chaotic downstream of int8 quantization - the same reason ORT itself is not
     bit-stable across thread counts (section 2). The audio gates are unmoved
     (decoder SNR 48.18 dB, corr 0.9999921, mel 0.6356 dB vs 0.6355 before), so the
-    difference is far below audibility, but it is real and the hash documents it.
-- The two WAVs are **not** bit-identical to each other by construction (int8 chaos,
-  section 2); they are close, not the same. Nothing here should be read as
-  byte-exact.
+    difference is far below audibility, but it is real.
 - Performance: **0.981 s synthesis for 1.840 s of audio, 42.7 ms/frame against an
   80.0 ms budget - 1.87x faster than realtime, single-threaded.** Down from 2.856 s
   (1.55x *slower* than realtime) before the two kernel changes in section 5.

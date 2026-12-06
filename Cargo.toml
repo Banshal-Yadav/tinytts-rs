@@ -1,0 +1,13 @@
+[workspace]
+resolver = "2"
+members = ["runtime", "g2p"]
+
+# Release profile for the whole workspace. This lives here rather than in each
+# member: cargo ignores a member's [profile] once the member is part of a
+# workspace, and the optimized numerics and benchmark numbers depend on it.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

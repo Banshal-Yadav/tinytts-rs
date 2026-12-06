@@ -1,0 +1,14 @@
+# Build output stays in runtime/target even though the workspace root is the
+# repository root. Every benchmark and verification script under scripts/ refers
+# to runtime/target/release, and the README quotes those paths, so moving the
+# directory would mean editing all of them for no gain.
+[build]
+target-dir = "runtime/target"
+
+# Link the C runtime statically on Windows. Without this the binary imports
+# VCRUNTIME140.dll and the api-ms-win-crt-* forwarders, so "copy one file to any
+# machine" is only true on a machine that already has the Visual C++ runtime.
+# Measured cost: tinytts.exe 594 KB -> 759 KB. The GNU/Linux targets keep their
+# defaults, where a static libc is a distribution decision rather than a flag.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
