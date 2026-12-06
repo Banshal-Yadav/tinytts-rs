@@ -384,7 +384,18 @@ cargo build --release
 cargo test --release --workspace
 ```
 
-Run it (the model is a separate download, see above):
+Run it (the model is a separate download, see above). Text in, audio out:
+
+```bash
+cd runtime
+echo "Hello there." | ./target/release/tinytts-live ../paradee_int8.onnx --wav out.wav
+```
+
+The G2P front end runs inside that command: text goes in, `out.wav` (24 kHz)
+comes out. Without `--wav` the same command plays the audio to the speakers
+instead of writing a file. `tinytts-live` is the binary that links the G2P crate;
+the smaller core binary takes phoneme ids directly, for when you already have
+them:
 
 ```bash
 cd runtime
@@ -393,7 +404,12 @@ cd runtime
 .\target\release\tinytts.exe ..\paradee_int8.onnx 0 16 43 44 45 16 4 0
 ```
 
-Or text in, audio out, through the G2P crate:
+That split is deliberate. `tinytts` is the zero-dependency core that stays at
+759 KB; linking the lexicon would add ~14 MB and bring in a crate, so the G2P
+front end lives in a separate binary. To see the ids for a sentence, use
+`g2p --ids` (see the G2P section above).
+
+Interactively, type sentences into `tinytts-live` and hear them immediately:
 
 ```bash
 cd runtime
@@ -407,12 +423,12 @@ Regenerating the lexicon (only needed if you change the sources) wants
 python g2p/gen_lexicon.py g2p/src/lexicon.bin
 ```
 
-The trailing numbers are phoneme token ids (see above). The model takes
-`input_ids [1, tokens]` (int64) and `speed [1]` (float32), and returns
+The trailing numbers on the `tinytts` line are phoneme token ids (see above). The
+model takes `input_ids [1, tokens]` (int64) and `speed [1]` (float32), and returns
 `waveform [1, samples]` at 24 kHz. Token 0 is BOS/EOS, 4 is `.`, 3 is `,`,
 16 is a space.
 
-Output goes to `out.wav`. Timing and memory go to stderr.
+`tinytts` writes `out.wav`; timing and memory go to stderr.
 
 ### Flags
 
