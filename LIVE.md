@@ -1,4 +1,4 @@
-# tinytts-live — Streaming TTS CLI
+# tinytts-live - Streaming TTS CLI
 
 Real-time text-to-speech in the terminal. Loads model once, streams audio directly to speakers.
 
@@ -37,15 +37,15 @@ reads past the table and panics.
 
 ## How It Works
 
-1. **Load once** — Model + G2P loaded at startup (~12 ms)
-2. **Chunk at boundaries** — sentence end (`.!?`) → clause break (`;:,`) → hard
+1. **Load once** - Model + G2P loaded at startup (~12 ms)
+2. **Chunk at boundaries** - sentence end (`.!?`) → clause break (`;:,`) → hard
    cut, capped at 40 content tokens, runt fragments < 10 tokens merged back
-3. **Render the line, then play** — all chunks are synthesized into one 24 kHz
+3. **Render the line, then play** - all chunks are synthesized into one 24 kHz
    mono buffer before the device is opened. Chunk N's tail is held back and
    overlap-added into chunk N+1's head (10 ms).
-4. **Auto-resample & interleave** — the whole line, once: 24 kHz mono → device
+4. **Auto-resample & interleave** - the whole line, once: 24 kHz mono → device
    rate (e.g. 48 kHz stereo), no external tools
-5. **Play from a complete buffer** — the cpal callback copies from that finished
+5. **Play from a complete buffer** - the cpal callback copies from that finished
    buffer through an atomic cursor, so it cannot run out of data. The callback
    also raises itself to `THREAD_PRIORITY_TIME_CRITICAL` on its first call, so
    it is not competing with the synthesis work for CPU.
@@ -65,18 +65,18 @@ reads past the table and panics.
 [live] line 1 done: g2p=4.8ms synth=147.2ms audio=1.43s RTF=9.71x play=1.74s rss=54.0MB peak=64.2MB
 ```
 
-- **synth** — Total synthesis time for all chunks of the line
-- **audio** — Generated audio duration
-- **RTF** — Real-time factor (audio_duration / synth_time). Higher = faster
-- **play** — Wall time the device took to consume the line. Should be
+- **synth** - Total synthesis time for all chunks of the line
+- **audio** - Generated audio duration
+- **RTF** - Real-time factor (audio_duration / synth_time). Higher = faster
+- **play** - Wall time the device took to consume the line. Should be
   `audio + ~0.3 s` (the drain grace); anything less means samples were dropped.
-- **block** — Frames per WASAPI block (10 ms here), from what the engine asks for.
-- **cb** — How many blocks the engine requested. Should be `play / block`.
-- **gap_max** — Worst delay between two consecutive block requests. A value
+- **block** - Frames per WASAPI block (10 ms here), from what the engine asks for.
+- **cb** - How many blocks the engine requested. Should be `play / block`.
+- **gap_max** - Worst delay between two consecutive block requests. A value
   larger than a few block durations means the engine went hungry and filled the
   gap with silence, which sounds like the narration stopping.
-- **starved** — Blocks requested more than 3 block durations late.
-- **rss/peak** — Resident memory during/after synthesis
+- **starved** - Blocks requested more than 3 block durations late.
+- **rss/peak** - Resident memory during/after synthesis
 
 ## Example Output
 
@@ -124,15 +124,15 @@ stdin → G2P → token IDs → chunk at punctuation
                        Audio device
 ```
 
-- **Zero dependencies in core runtime** — `tinytts` library has no deps
-- **Live binary adds** — `cpal` (audio), `winapi` (RSS on Windows), `tinytts-g2p` (text→tokens)
-- **Memory** — ~55 MB loaded, peaks ~66 MB for 20 s of audio (the line's PCM
+- **Zero dependencies in core runtime** - `tinytts` library has no deps
+- **Live binary adds** - `cpal` (audio), `winapi` (RSS on Windows), `tinytts-g2p` (text→tokens)
+- **Memory** - ~55 MB loaded, peaks ~66 MB for 20 s of audio (the line's PCM
   buffer is held whole: 4 bytes × channels × device rate × duration)
-- **Speed** — RTF 9–13x (synthesis 9–13x faster than real-time playback)
+- **Speed** - RTF 9-13x (synthesis 9-13x faster than real-time playback)
 
 ## Performance Tips
 
-- `--chunk 40`–`60` keeps per-chunk bursts short; below ~20 the BOS/EOS padding
+- `--chunk 40`-`60` keeps per-chunk bursts short; below ~20 the BOS/EOS padding
   per chunk starts to dominate
 - Long lines hold the whole PCM buffer in RAM (~14 MB for 36 s at 48 kHz stereo)
 - Pin the process: `start /affinity 2 tinytts-live.exe ...` (Windows)
