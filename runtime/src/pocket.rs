@@ -34,6 +34,18 @@ use crate::tok::Tokenizer;
 /// only makes priming slower and the attention cache is fixed at 1000 positions.
 pub const MAX_CLIP_SECONDS: f64 = 30.0;
 
+/// Latents per `mimi_decoder` call. The reference decodes every latent the
+/// generator has queued, so the batch size only bounds latency, not output.
+pub const DECODE_FRAMES: usize = 12;
+
+/// Tokens per second the reference uses to size a chunk's frame budget.
+const TOKENS_PER_SECOND_ESTIMATE: f64 = 3.0;
+/// Slack on that estimate, in seconds.
+const GEN_SECONDS_PADDING: f64 = 2.0;
+
+/// The `max_frames` value that means "size the budget from the token count".
+const DEFAULT_MAX_FRAMES: usize = 500;
+
 /// Wall-clock accounting for the pipeline glue.
 ///
 /// Per-node `Instant::now()` inside `Exec::run` costs ~7 us per node, which is
@@ -43,7 +55,7 @@ pub const MAX_CLIP_SECONDS: f64 = 30.0;
 /// numbers add up to the measured synthesis wall.
 /// Phase and call accumulators for one synthesis run. `Clone` so the harness can
 /// keep the fastest run's phase split while still averaging per-op totals.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Prof {
     /// (label, nanoseconds) summed over the whole run.
     pub phase: Vec<(String, u64)>,
@@ -51,16 +63,6 @@ pub struct Prof {
     pub calls: Vec<(String, u64)>,
     /// Frame count actually generated (for per-frame normalisation).
     pub frames: usize,
-}
-
-impl Default for Prof {
-    fn default() -> Self {
-        Prof {
-            phase: Vec::new(),
-            calls: Vec::new(),
-            frames: 0,
-        }
-    }
 }
 
 impl Prof {
@@ -106,7 +108,9 @@ pub struct Meta {
     pub min_frames_before_eos: usize,
     pub frames_after_eos: usize,
     pub max_token_per_chunk: usize,
+    pub max_decode_frames: usize,
     pub max_frames: usize,
+    pub chunk_opts: crate::chunk::ChunkOpts,
     pub insert_bos_before_voice: bool,
     pub bos_before_voice_file: String,
     pub tokenizer_file: String,
@@ -135,12 +139,25 @@ impl StateEntry {
 }
 
 impl Meta {
+    /// Frames to generate for a chunk of `tokens` tokens.
+    ///
+    /// The reference does not run to a fixed ceiling: it sizes the budget from the
+    /// token count, so a long chunk gets room to finish and a short one cannot
+    /// ramble. `max_frames` overrides it when set from the CLI.
+    pub fn max_gen_len(&self, tokens: usize) -> usize {
+        if self.max_frames != DEFAULT_MAX_FRAMES {
+            return self.max_frames;
+        }
+        let secs = tokens as f64 / TOKENS_PER_SECOND_ESTIMATE + GEN_SECONDS_PADDING;
+        (secs * self.frame_rate).ceil() as usize
+    }
+
     /// Frames to keep generating after EOS fires.
     ///
-    /// Depends on the chunk's word count: the reference implementation uses 3
-    /// for very short chunks (<= 4 words) and 1 otherwise, plus the bundle's
-    /// `frames_after_eos_offset`, unless the bundle recommends an explicit
-    /// count. Getting this wrong changes the frame count and therefore the audio.
+    /// Depends on the chunk's word count: the reference uses 3 for very short
+    /// chunks (<= 4 words) and 1 otherwise, then adds a fixed 2. The bundle's
+    /// `frames_after_eos_offset` records that same 2, so it is read when present
+    /// and defaulted to 2 otherwise; an explicit recommendation overrides both.
     pub fn frames_after_eos(&self, chunk: &str) -> usize {
         if let Some(J::Num(n)) = self.raw.get("model_recommended_frames_after_eos") {
             return *n as usize;
@@ -151,7 +168,7 @@ impl Meta {
             .raw
             .get("frames_after_eos_offset")
             .map(|v| v.as_usize())
-            .unwrap_or(0);
+            .unwrap_or(2);
         base + offset
     }
 }
@@ -184,7 +201,9 @@ impl Meta {
             min_frames_before_eos: get_u("min_frames_before_eos").unwrap_or(0),
             frames_after_eos,
             max_token_per_chunk: get_u("max_token_per_chunk").unwrap_or(50),
-            max_frames: 500,
+            max_decode_frames: get_u("max_decode_frames").unwrap_or(DECODE_FRAMES),
+            max_frames: DEFAULT_MAX_FRAMES,
+            chunk_opts: crate::chunk::ChunkOpts::from_meta(&raw),
             insert_bos_before_voice: raw
                 .get("insert_bos_before_voice")
                 .map(|v| v.as_bool())
@@ -281,6 +300,55 @@ pub fn fresh_state(e: &StateEntry) -> T {
         _ => {}
     }
     t
+}
+
+/// The reference's 5 ms linear fade-in (`sample_rate // 200` samples).
+///
+/// A freshly initialised Mimi decoder emits a small step in its first samples,
+/// about -41 dBFS, which is audible as a click at the start of every chunk.
+fn fade_ramp(sample_rate: usize) -> Vec<f32> {
+    let n = (sample_rate / 200).max(1);
+    (0..n).map(|i| i as f32 / n as f32).collect()
+}
+
+/// Decode the queued latents and apply the one-shot fade-in.
+#[allow(clippy::too_many_arguments)]
+fn decode_batch(
+    ed: &mut Exec,
+    decoder: &Model,
+    md: &Meta,
+    mimi_state: &mut Vec<(String, T)>,
+    pending: &mut Vec<f32>,
+    audio: &mut Vec<f32>,
+    fade_in: &mut Option<Vec<f32>>,
+    prof: &mut Prof,
+) {
+    let dim = md.latent_dim;
+    let nf = pending.len() / dim;
+    let mut feeds: Vec<(String, T)> = vec![(
+        "latent".into(),
+        T::from_f32(vec![1, nf, dim], std::mem::take(pending)),
+    )];
+    feeds.extend(mimi_state.iter().cloned());
+    ed.acct_tag = "mimi_decoder".into();
+    let t_dec = std::time::Instant::now();
+    let dout = ed.run(decoder, feeds);
+    prof.add("mimi_decoder", t_dec.elapsed().as_nanos() as u64);
+    ed.acct_tag.clear();
+    let mut pcm = dout[0].f().to_vec();
+    if let Some(ramp) = fade_in.take() {
+        let n = ramp.len().min(pcm.len());
+        for (s, g) in pcm.iter_mut().zip(ramp.iter()).take(n) {
+            *s *= g;
+        }
+    }
+    audio.append(&mut pcm);
+    *mimi_state = md
+        .mimi_state
+        .iter()
+        .enumerate()
+        .map(|(i, s)| (s.input_name.clone(), dout[1 + i].clone()))
+        .collect();
 }
 
 /// The five graphs plus the tokenizer and metadata.
@@ -409,7 +477,7 @@ impl Bundle {
             embeds.extend_from_slice(&npy.f32s());
             frames += npy.shape[1];
         }
-        embeds.extend_from_slice(&voice_latents.f());
+        embeds.extend_from_slice(voice_latents.f());
         frames += voice_latents.dims[1];
 
         let mut feeds: Vec<(String, T)> = vec![
@@ -512,7 +580,7 @@ impl Bundle {
     ) -> Vec<f32> {
         let md = &self.meta;
         let dim = md.latent_dim;
-        let chunks = self.split_text(text);
+        let chunks = self.chunk_text(text);
         let std = md.temperature.sqrt();
         let mut audio: Vec<f32> = Vec::new();
         let mut frame_idx = 0usize;
@@ -530,6 +598,7 @@ impl Bundle {
             // Condition on the text. Empty sequence, so the transformer consumes
             // only the text embeddings.
             let embeds = self.text_embeddings(ex, chunk);
+            let chunk_tokens = self.tok.encode(chunk).len();
             {
                 let mut feeds: Vec<(String, T)> = vec![
                     (
@@ -554,13 +623,18 @@ impl Bundle {
 
             // Autoregressive frame loop.
             let mut current = T::from_f32(vec![1, 1, dim], vec![f32::NAN; dim]);
-            let mut latents: Vec<T> = Vec::new();
             let mut pending: Vec<f32> = Vec::new();
             let mut eos_step: Option<usize> = None;
             let empty_text = T::from_f32(vec![1, 0, md.conditioning_dim], Vec::new());
             let frames_after = md.frames_after_eos(chunk);
+            let max_gen_len = md.max_gen_len(chunk_tokens);
 
-            for step in 0..md.max_frames {
+            // A fresh Mimi decoder state puts a small step (about -41 dBFS) in its
+            // first samples, heard as a click at the start of every chunk. The
+            // reference fades the first 5 ms in; without it the onset is a step.
+            let mut fade_in = Some(fade_ramp(md.sample_rate));
+
+            for step in 0..max_gen_len {
                 let mut feeds: Vec<(String, T)> = vec![
                     ("sequence".into(), current.clone()),
                     ("text_embeddings".into(), empty_text.clone()),
@@ -580,12 +654,19 @@ impl Bundle {
                         md.eos_threshold, md.min_frames_before_eos
                     );
                 }
-                if eos_logit > md.eos_threshold && eos_step.is_none() && step >= md.min_frames_before_eos
+                if eos_logit > md.eos_threshold
+                    && eos_step.is_none()
+                    && step >= md.min_frames_before_eos
                 {
                     eos_step = Some(step);
                 }
-                let should_stop =
-                    eos_step.map(|s| step >= s + frames_after).unwrap_or(false);
+                // The frame that crosses `eos_step + frames_after` is not emitted.
+                // It is generated from a state that has already decided to stop, so
+                // its latent is unconstrained; keeping it adds 80 ms of babble per
+                // chunk and is the reference's explicit choice, not an off-by-one.
+                if eos_step.is_some_and(|s| step >= s + frames_after) {
+                    break;
+                }
 
                 // z ~ N(0, sqrt(temperature)) from the caller's noise source, then
                 // the one-step flow maps it to the latent.
@@ -623,8 +704,7 @@ impl Bundle {
                     .expect("flow output");
                 prof.add("flow_lm_flow", t_flow.elapsed().as_nanos() as u64);
                 ex.acct_tag.clear();
-                latents.push(latent.clone());
-                pending.extend_from_slice(&latent.f());
+                pending.extend_from_slice(latent.f());
                 current = T::from_f32(vec![1, 1, dim], latent.f().to_vec());
 
                 flow_state = md
@@ -647,99 +727,62 @@ impl Bundle {
                 prof.frames += 1;
 
                 // Decode in batches; the decoder is stateful across batches.
-                let decode_frames = 12usize;
-                if pending.len() / dim >= decode_frames || (should_stop && !pending.is_empty()) {
-                    let nf = pending.len() / dim;
-                    let mut feeds: Vec<(String, T)> = vec![(
-                        "latent".into(),
-                        T::from_f32(vec![1, nf, dim], std::mem::take(&mut pending)),
-                    )];
-                    feeds.extend(mimi_state.iter().cloned());
-                    ed.acct_tag = "mimi_decoder".into();
-                    let t_dec = std::time::Instant::now();
-                    let dout = ed.run(&self.mimi_decoder, feeds);
-                    prof.add("mimi_decoder", t_dec.elapsed().as_nanos() as u64);
-                    ed.acct_tag.clear();
-                    audio.extend_from_slice(&dout[0].f());
-                    mimi_state = md
-                        .mimi_state
-                        .iter()
-                        .enumerate()
-                        .map(|(i, s)| (s.input_name.clone(), dout[1 + i].clone()))
-                        .collect();
-                    latents.clear();
-                }
-                if should_stop {
-                    break;
+                if pending.len() / dim >= md.max_decode_frames {
+                    decode_batch(
+                        ed,
+                        &self.mimi_decoder,
+                        md,
+                        &mut mimi_state,
+                        &mut pending,
+                        &mut audio,
+                        &mut fade_in,
+                        prof,
+                    );
                 }
             }
-            if ci + 1 < chunks.len() {
-                // Inter-chunk gap, matching the reference player.
-                audio.extend(std::iter::repeat_n(0f32, (0.25 * md.sample_rate as f64) as usize));
+
+            // Flush the tail of the chunk. The reference does this through a queue
+            // sentinel; batching it here is the same set of frames.
+            if !pending.is_empty() {
+                decode_batch(
+                    ed,
+                    &self.mimi_decoder,
+                    md,
+                    &mut mimi_state,
+                    &mut pending,
+                    &mut audio,
+                    &mut fade_in,
+                    prof,
+                );
             }
         }
         audio
     }
 
-    /// Split on sentence boundaries so no chunk exceeds `max_token_per_chunk`.
-    fn split_text(&self, text: &str) -> Vec<String> {
-        let mut t = text.to_string();
-        if let Some(rc) = self.meta.raw.get("replace_characters") {
-            for (from, to) in rc.as_obj() {
-                t = t.replace(from.as_str(), to.as_str());
-            }
-        }
-        let t = t.split_whitespace().collect::<Vec<_>>().join(" ");
-        if t.is_empty() {
-            return vec![String::new()];
-        }
-        let mut t = t;
-        if let Some(c) = t.chars().next() {
-            if c.is_ascii_lowercase() {
-                t = format!("{}{}", c.to_ascii_uppercase(), &t[c.len_utf8()..]);
-            }
-        }
-        if t.chars().last().is_some_and(|c| c.is_alphanumeric()) {
-            t.push('.');
-        }
-        let max = self.meta.max_token_per_chunk;
-        let mut chunks = Vec::new();
-        let mut cur = String::new();
-        for sentence in split_sentences(&t) {
-            if !cur.is_empty() && self.tok.encode(&format!("{cur} {sentence}")).len() > max {
-                chunks.push(std::mem::take(&mut cur));
-            }
-            if cur.is_empty() {
-                cur = sentence;
-            } else {
-                cur = format!("{cur} {sentence}");
-            }
-        }
-        if !cur.is_empty() {
-            chunks.push(cur);
-        }
-        chunks
+    /// Split `text` the way the reference implementation does.
+    ///
+    /// See `crate::chunk`: the rules are not obvious (inner punctuation, closing
+    /// quotes, decimal gluing, comma sub-split) and each one changes the chunk
+    /// count, so this delegates rather than re-deriving them.
+    pub fn chunk_text(&self, text: &str) -> Vec<String> {
+        crate::chunk::split_into_best_sentences(
+            &self.tok,
+            text,
+            self.meta.max_token_per_chunk,
+            &self.meta.chunk_opts,
+        )
     }
-}
 
-fn split_sentences(t: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut cur = String::new();
-    for c in t.chars() {
-        cur.push(c);
-        if matches!(c, '.' | '!' | '?') {
-            let s = cur.trim().to_string();
-            if !s.is_empty() {
-                out.push(s);
-            }
-            cur.clear();
-        }
+    /// `prepare_text_prompt` on its own, for the chunker differential test.
+    pub fn prepare_text(&self, text: &str) -> String {
+        crate::chunk::prepare_text_prompt(text, &self.meta.chunk_opts).0
     }
-    let s = cur.trim().to_string();
-    if !s.is_empty() {
-        out.push(s);
+
+    /// Token count of a prepared string, as the reference counts it.
+    pub fn token_count(&self, text: &str) -> usize {
+        let (prepared, _) = crate::chunk::prepare_text_prompt(text, &self.meta.chunk_opts);
+        self.tok.encode(prepared.trim()).len()
     }
-    out
 }
 
 fn truncate(s: &str, n: usize) -> String {

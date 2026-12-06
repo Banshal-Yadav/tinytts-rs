@@ -25,6 +25,7 @@
 #![allow(clippy::excessive_precision)]
 
 pub mod alloc;
+pub mod chunk;
 pub mod exec;
 pub mod fuse;
 pub mod graph;

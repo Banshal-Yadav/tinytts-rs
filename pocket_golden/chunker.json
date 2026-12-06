@@ -1,0 +1,114 @@
+[
+ {
+  "text": "The quick brown fox jumps over the lazy dog. Pack my box with five dozen liquor jugs. How vexingly quick daft zebras jump. Sphinx of black quartz, judge my vow.",
+  "chunks": [
+   {
+    "text": "The quick brown fox jumps over the lazy dog. Pack my box with five dozen liquor jugs. How vexingly quick daft zebras jump.",
+    "tokens": 45
+   },
+   {
+    "text": "Sphinx of black quartz, judge my vow.",
+    "tokens": 14
+   }
+  ],
+  "prepared": "The quick brown fox jumps over the lazy dog. Pack my box with five dozen liquor jugs. How vexingly quick daft zebras jump. Sphinx of black quartz, judge my vow."
+ },
+ {
+  "text": "Hello world.",
+  "chunks": [
+   {
+    "text": "Hello world.",
+    "tokens": 3
+   }
+  ],
+  "prepared": "Hello world."
+ },
+ {
+  "text": "hello world",
+  "chunks": [
+   {
+    "text": "Hello world.",
+    "tokens": 3
+   }
+  ],
+  "prepared": "Hello world."
+ },
+ {
+  "text": "The quick brown fox jumps over the lazy dog.",
+  "chunks": [
+   {
+    "text": "The quick brown fox jumps over the lazy dog.",
+    "tokens": 14
+   }
+  ],
+  "prepared": "The quick brown fox jumps over the lazy dog."
+ },
+ {
+  "text": "A line without any final punctuation",
+  "chunks": [
+   {
+    "text": "A line without any final punctuation.",
+    "tokens": 12
+   }
+  ],
+  "prepared": "A line without any final punctuation."
+ },
+ {
+  "text": "Dr. Miller went to Washington. He arrived at 3.14 p.m. and paid $822.95, then left.",
+  "chunks": [
+   {
+    "text": "Dr. Miller went to Washington. He arrived at 3.14 p.m. and paid $822.95, then left.",
+    "tokens": 39
+   }
+  ],
+  "prepared": "Dr. Miller went to Washington. He arrived at 3.14 p.m. and paid $822.95, then left."
+ },
+ {
+  "text": "This is a very long sentence that goes on and on and on, with many commas, several clauses, and enough words that it must be sub-split on punctuation because it exceeds the fifty token limit by a wide margin, which forces the fallback path in the reference chunker.",
+  "chunks": [
+   {
+    "text": "This is a very long sentence that goes on and on and on, with many commas, several clauses,",
+    "tokens": 28
+   },
+   {
+    "text": "and enough words that it must be sub-split on punctuation because it exceeds the fifty token limit by a wide margin,",
+    "tokens": 41
+   },
+   {
+    "text": "which forces the fallback path in the reference chunker.",
+    "tokens": 16
+   }
+  ],
+  "prepared": "This is a very long sentence that goes on and on and on, with many commas, several clauses, and enough words that it must be sub-split on punctuation because it exceeds the fifty token limit by a wide margin, which forces the fallback path in the reference chunker."
+ },
+ {
+  "text": "\"Stop.\" she said. (quietly.) Then silence.",
+  "chunks": [
+   {
+    "text": "\"Stop.\" she said. (quietly.) Then silence.",
+    "tokens": 21
+   }
+  ],
+  "prepared": "\"Stop.\" she said. (quietly.) Then silence."
+ },
+ {
+  "text": "Wait... what? Really!  Yes.",
+  "chunks": [
+   {
+    "text": "Wait... what? Really! Yes.",
+    "tokens": 9
+   }
+  ],
+  "prepared": "Wait... what? Really! Yes."
+ },
+ {
+  "text": "He said \u201chi\u201d and left \u2014 without a word.",
+  "chunks": [
+   {
+    "text": "He said \u201chi\u201d and left , without a word.",
+    "tokens": 19
+   }
+  ],
+  "prepared": "He said \u201chi\u201d and left , without a word."
+ }
+]
