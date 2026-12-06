@@ -825,3 +825,46 @@ the first 100 samples against the input peak, not just the interior.
 It stays in `scripts/verify/` and not in the runtime: it is a post-processor over
 a finished WAV, not inference, and the runtime has no business knowing about
 playback rate.
+
+### Is the output robotic because of us? No. Three controls.
+
+The question that no differential gate answers: every gate here compares our math
+to ONNX Runtime's math, so a model that sounds robotic passes every gate. Raised
+directly and fairly. Settled with three measurements, all on the same voice state
+(`voice_real`), the same z (ORT's, replayed through `--z`), the same text.
+
+1. **The oracle sounds the same.** `python scripts/verify/pocket_ort_gen.py` on
+   `claude`, 65 words: ORT's own WAV is 17.76 s, ours 18.16 s. Played back and
+   compared, ORT's output was heard as "similar to ours, a bit more stable, not
+   too good". The ceiling is the model, not the runtime: a compressed
+   2M-parameter export at temperature 0.3 replaying 3.4 words/s. Nothing in
+   `src/kernels/` changes that.
+
+2. **We are as close to ORT as ORT is to itself.** Feed both paths the same voice
+   state and the same 54-frame z sequence (`_cmp_ort.wav` vs `_cmp_rust.wav`):
+
+       our runtime vs ORT           corr 0.742   SNR 2.85 dB   max|diff| 0.171
+       ORT vs ORT, voice state      corr 0.778   SNR 3.60 dB   max|diff| 0.189
+           nudged by 1e-7
+
+   The control is the point. A 1e-7 relative jitter on the *primed voice state*
+   moves ORT as far from its own output as we sit from it. There is no systematic
+   instability to fix; we are on the same float32 noise floor ORT is on.
+
+3. **The divergence is the walk, not a kernel.** Latents against ORT's, same run:
+   frame 0 max|diff| **0.00000**, frame 10 0.08743, frame 40 2.11497. Frame 0
+   exact means the encoder, priming and first flow step agree to the bit; the gap
+   is float32 rounding amplified by 54 autoregressive steps. This is the same
+   mechanism as the documented +-1-frame EOS drift (`enc_gate` 37.68 dB, `enc_nodes`
+   0 divergent).
+
+Consequence: "it sounds robotic" is not actionable in this runtime, and no amount
+of speed work changes it. If naturalness is the goal it needs a different export
+or a different model, and that is a modelling decision, not an inference one. What
+*is* in reach, and only if a listener says we are worse than ORT on a blind A/B:
+the int8 `mimi_decoder` path, chunk boundaries, and the 5 ms fade. Not the kernels.
+
+The measurement that would settle naturalness rather than agreement is a
+perceptual metric (UTMOS/DNSMOS/SQUIM, torch, scripts only) or a blind A/B scored
+by a human. Neither exists in this repo yet. Correlations here mean "matches ORT",
+never "sounds human", and should not be quoted as if they did.
