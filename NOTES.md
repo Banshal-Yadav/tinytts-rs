@@ -789,3 +789,39 @@ What stands, measured: 0.95 is the accepted setting, the recipe is `claude` cut
 to 5 s and then `speed.py --speed 0.95`, and the clip choice is the part with
 evidence behind it (`ref_audit.py`: claude 1.03x the expected length, the other
 nine clips 1.67x to 2.80x).
+
+### Pitch-preserving stretch (`speed.py --mode phase`)
+
+The `--speed` path above is a resample, so duration and pitch scale together:
+0.95 drops F0 by 0.81 semitones, 0.90 by 1.74. That drop is the whole of the
+"voice sounds lower" complaint. `--mode phase` replaces the resample with a phase
+vocoder (STFT phase advance + identity phase locking, Laroche and Dolson 1999):
+the time base changes, F0 does not.
+
+Measured on `voice_out/claude_5s.wav` (F0 median 115.4 Hz), same source for all
+four rows, autocorrelation F0 at 1024/256:
+
+    file                        F0med    p5    p95    vs source
+    claude_095_phase.wav        115.9   99.2  150.0    +0.08 semitones
+    claude_090_phase.wav        115.9   99.6  149.1    +0.08
+    claude_final_095.wav  (rate) 110.1   94.5  141.2    -0.81
+    claude_090_rate.wav   (rate) 104.3   89.3  133.3    -1.74
+
+Output lengths match the resample paths to one sample (19.116 s and 20.178 s).
+A synthetic 200 Hz tone round-trips at 199.8-200.5 Hz for ratios 0.8, 1.0526,
+1.1111 and 1.25, with `len(y) == round(len(x) * ratio)` exactly in all four.
+
+**The first version was wrong and the gate caught it.** Clamping the window-sum
+denominator at 1e-9 made the first 11 samples of a 20 s clip read as a peak of
+0.831 when the input peaks at 0.341 - a step at the very start, the same shape as
+the noise the frame loop's 5 ms fade-in exists to hide. The Hann window tapers to
+zero at both ends, so the first and last `hop` samples have nothing like full
+coverage and dividing by a clamped near-zero amplifies float residue. Fixed by
+zero-padding the analysis input by `n_fft` on each side so the ramp sits over
+silence, then trimming `pad * ratio` from the front and `len(x) * ratio` to
+length; peak then matches the input at 0.341. If this is ever re-touched, check
+the first 100 samples against the input peak, not just the interior.
+
+It stays in `scripts/verify/` and not in the runtime: it is a post-processor over
+a finished WAV, not inference, and the runtime has no business knowing about
+playback rate.
