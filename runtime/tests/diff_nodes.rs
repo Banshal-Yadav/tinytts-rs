@@ -4,10 +4,10 @@
 //! This test needs neither Python nor onnxruntime at run time.
 //!
 //! Two modes:
-//!   * `teacher_forced` — for each node in topological order, feed OUR kernel
+//!   * `teacher_forced`, for each node in topological order, feed OUR kernel
 //!     ORT's real input tensors, run only that node, compare to ORT's output.
 //!     Isolates kernel bugs from upstream error propagation.
-//!   * `full_graph` — run the whole graph with our own upstream outputs and
+//!   * `full_graph`, run the whole graph with our own upstream outputs and
 //!     report the first node whose diff exceeds tolerance.
 //!
 //! Run:  cargo test --release --test diff_nodes -- --nocapture
@@ -323,7 +323,7 @@ fn load_model() -> Model {
 }
 
 // ---------------------------------------------------------------------------
-// Mode 0: coverage — which golden nodes are absent from our graph
+// Mode 0: coverage, which golden nodes are absent from our graph
 // ---------------------------------------------------------------------------
 
 #[test]

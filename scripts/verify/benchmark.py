@@ -127,7 +127,7 @@ def bench_python():
 
 def bench_rust():
     if not os.path.exists(RUST_EXE):
-        raise SystemExit(f"missing {RUST_EXE} — run: cd runtime && cargo build --release")
+        raise SystemExit(f"missing {RUST_EXE}, run: cd runtime && cargo build --release")
 
     args = [RUST_EXE, MODEL] + [str(i) for i in IDS]
 
@@ -192,7 +192,7 @@ def _parse_dur(s):
 def report(rows):
     print()
     print("=" * 78)
-    print(f"tinytts benchmark — {len(IDS)} tokens, {RUNS} runs, 1 thread")
+    print(f"tinytts benchmark, {len(IDS)} tokens, {RUNS} runs, 1 thread")
     print("=" * 78)
     hdr = f"{'runtime':<22} {'load':>10} {'synth':>10} {'audio':>8} {'RTF':>8} {'RSS':>10}"
     print(hdr)

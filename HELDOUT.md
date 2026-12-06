@@ -19,7 +19,7 @@ the line endings were normalized. Hash the LF form, not a local CRLF copy.
 204 English sentences, none of which appear in the spike's 520-sentence
 development set (`g2p-spike/sentences.json` / `ref.json`). Overlap was
 verified programmatically: case-insensitive, whitespace-normalized exact
-match against every text in both spike files — 0 matches.
+match against every text in both spike files, 0 matches.
 
 | Source | Count |
 |---|---|

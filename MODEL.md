@@ -93,7 +93,7 @@ Tests that need it skip with an explanatory message when it is absent.
 
 ## What is not included
 
-- Model weights (`*.onnx`) — gitignored, download from the link above
-- Golden tensors (`golden*/`) — ~3.4 GB, regenerate with `scripts/verify/dump_golden.py`
-- The Python baseline environment (`.venv/`) — see the model card for the
+- Model weights (`*.onnx`), gitignored, download from the link above
+- Golden tensors (`golden*/`), ~3.4 GB, regenerate with `scripts/verify/dump_golden.py`
+- The Python baseline environment (`.venv/`), see the model card for the
   upstream package

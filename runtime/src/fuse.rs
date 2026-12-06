@@ -698,7 +698,7 @@ fn producer_of(g: &Graph, name: &str) -> Option<usize> {
         .position(|n| n.outs.iter().any(|o| o == name))
 }
 
-/// `head.k` is `Cast(fp16 init [1,64,1])` — the harmonic index vector.
+/// `head.k` is `Cast(fp16 init [1,64,1])`, the harmonic index vector.
 fn is_harmonic_index(g: &Graph, name: &str) -> bool {
     cast_src_is(g, name, "head.k_16")
 }

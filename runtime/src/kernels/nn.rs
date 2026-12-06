@@ -62,7 +62,7 @@ pub fn dequant_lstm(wq: &T, rq: &T, bq: &T, layout: i64) -> LstmW {
 /// ONNX LSTM. Returns (Y, Y_h, Y_c).
 ///
 /// Y   : [seq, dirs, batch, hidden]
-/// Y_h : [dirs, batch, hidden] — forward: state after the last step;
+/// Y_h : [dirs, batch, hidden], forward: state after the last step;
 ///                              backward: state after consuming input t=0.
 /// Y_c : same layout as Y_h, cell state.
 pub fn lstm(x: &T, lw: &LstmW, seq: usize, batch: usize) -> (T, T, T) {
