@@ -99,6 +99,58 @@ fn identity_perm_is_exact() {
 }
 
 #[test]
+fn size_one_axis_swaps_are_copies() {
+    // The dominant `flow_lm_main` shape is `[1,N,1,64]` perm `[0,2,1,3]`, which
+    // swaps a length-1 axis with a length-N one and therefore moves no data. The
+    // fast path returns an alias for this; the oracle still produces the same
+    // bytes, so `check` pins it.
+    for n in [1usize, 2, 3, 17, 64, 133, 2000] {
+        check(&[1, n, 1, 64], &[0, 2, 1, 3]);
+    }
+    check(&[1, 128, 1, 64], &[0, 2, 1, 3]);
+    // Two length->1 axes that do reorder: must NOT take the copy path.
+    check(&[2, 3, 4], &[0, 2, 1]);
+    check(&[3, 4, 5, 6], &[0, 2, 1, 3]);
+    check(&[1, 5, 7, 3], &[0, 2, 1, 3]);
+}
+
+#[test]
+fn f32_tile_kernel_boundaries() {
+    // The f32 path dispatches to an 8x8 AVX2 tile kernel and does the ragged
+    // bottom band and right column element-wise. Every case where that split
+    // changes (exact multiples of 8, one axis exact and the other not, both
+    // ragged, sub-tile sizes) is checked against the byte-copy oracle.
+    check(&[1, 8, 8], &[0, 2, 1]);
+    check(&[1, 16, 16], &[0, 2, 1]);
+    check(&[1, 8, 9], &[0, 2, 1]);
+    check(&[1, 9, 8], &[0, 2, 1]);
+    check(&[1, 17, 33], &[0, 2, 1]);
+    check(&[1, 133, 64], &[0, 2, 1]);
+    check(&[1, 1, 8, 8], &[0, 1, 3, 2]);
+    check(&[1, 3, 133, 64], &[0, 1, 3, 2]);
+    check(&[1, 3, 132, 64], &[0, 1, 3, 2]);
+    check(&[1, 2, 7, 5], &[0, 1, 3, 2]);
+    check(&[5, 3], &[1, 0]);
+    check(&[8, 8], &[1, 0]);
+}
+
+#[test]
+fn wide_planes_round_trip() {
+    // 2-D planes large enough that the tile walk covers many 8x8 blocks, and
+    // transposing twice must return the original bytes exactly.
+    for (r, c) in [(64usize, 576usize), (24, 23042), (2000, 64)] {
+        let n = r * c;
+        let v: Vec<f32> = (0..n).map(|i| ((i % 977) as f32).sin()).collect();
+        let x = T::from_f32(vec![r, c], v);
+        let once = shape::transpose(&x, &[1, 0]);
+        assert_eq!(once.dims, vec![c, r]);
+        assert_eq!(once.f(), general(&x, &[1, 0]).f(), "{r}x{c}");
+        let back = shape::transpose(&once, &[1, 0]);
+        assert_eq!(back.f(), x.f(), "{r}x{c} round trip");
+    }
+}
+
+#[test]
 fn non_f32_dtypes_take_the_general_path() {
     // esz > 1 gates the fast path; verify an 8-byte dtype is still correct.
     let dims = vec![1, 4, 6];

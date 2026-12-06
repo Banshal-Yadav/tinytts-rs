@@ -1,5 +1,6 @@
 ﻿use crate::onnx::Dt;
 use crate::tensor::{norm_axis, strides, T};
+use std::sync::OnceLock;
 
 pub fn reshape(x: &T, shape: &[i64]) -> T {
     let mut d = Vec::with_capacity(shape.len());
@@ -45,10 +46,46 @@ pub fn transpose(x: &T, perm: &[i64]) -> T {
         }
     }
     let od: Vec<usize> = p2.iter().map(|&p| x.dims[norm_axis(p, xr)]).collect();
-    let mut out = T::new(x.dt, od.clone());
     let xs = strides(&x.dims);
     let os = strides(&od);
     let esz = x.dt.size();
+
+    // Layout-identity permutation. A transpose only moves data when it reorders
+    // axes of length > 1: a size-1 axis carries no information, and a contiguous
+    // offset is unchanged if the surviving axes keep their relative order, since
+    // a stride is the product of the dims that follow and size-1 dims contribute
+    // 1 to that product wherever they sit.
+    //
+    // This is the dominant `flow_lm_main` case: `[1,N,1,64]` perm `[0,2,1,3]`
+    // swaps a length-1 axis with a length-N one, so it is a pure copy. Sending it
+    // through the general loop cost two integer divisions per element to perform
+    // a memcpy, which is why speeding up the scatter kernel itself changed
+    // nothing end to end.
+    let mut pos = vec![0usize; xr];
+    for (d, &p) in p2.iter().enumerate() {
+        pos[norm_axis(p, xr)] = d;
+    }
+    let mut last: Option<usize> = None;
+    let mut reorders = false;
+    for a in 0..xr {
+        if x.dims[a] <= 1 {
+            continue;
+        }
+        if last.is_some_and(|l| pos[a] < l) {
+            reorders = true;
+            break;
+        }
+        last = Some(pos[a]);
+    }
+    if !reorders {
+        return T {
+            dt: x.dt,
+            dims: od,
+            d: x.d.clone(),
+        };
+    }
+
+    let mut out = T::new(x.dt, od);
 
     // Fast path. Without it the general loop below recomputes `r` integer
     // divisions per output element and stores one element at a time, so the
@@ -109,11 +146,18 @@ fn plain_transpose_2d(dims: &[usize], p2: &[i64], xr: usize) -> Option<(usize, u
 /// Blocked transpose of `batches` contiguous `rows x cols` planes, `esz` bytes
 /// per element.
 ///
-/// Walks in 16x16 tiles so both the source row and the destination row being
-/// written are contiguous runs of 16 elements, which keeps every store landing
-/// in a line that is already open. A scalar double loop would stride the
-/// destination by `rows * esz` and miss on nearly every element.
+/// Walks in tiles so both the source row and the destination row being written
+/// are contiguous runs, which keeps every store landing in a line that is
+/// already open. A scalar double loop would stride the destination by
+/// `rows * esz` and miss on nearly every element.
+///
+/// f32 takes the SIMD 8x8 tile below. The byte-copy loop here is kept as the
+/// oracle for every other element size (the models transpose i64 only).
 fn block_transpose(src: &[u8], dst: &mut [u8], esz: usize, rows: usize, cols: usize, batches: usize) {
+    if esz == 4 {
+        block_transpose_f32(src, dst, rows, cols, batches);
+        return;
+    }
     const T: usize = 16;
     let plane_src = rows * cols * esz;
     let plane_dst = cols * rows * esz;
@@ -137,6 +181,139 @@ fn block_transpose(src: &[u8], dst: &mut [u8], esz: usize, rows: usize, cols: us
                 c0 = c1;
             }
             r0 = r1;
+        }
+    }
+}
+
+/// One 8x8 f32 tile: `(src, dst, src_row_stride_elems, dst_row_stride_elems)`,
+/// both pointers at the tile origin.
+type TileF32 = unsafe fn(*const u8, *mut u8, usize, usize);
+
+/// The AVX2 f32 tile kernel, resolved once like `sgemm::gemm`'s. `None` when the
+/// target has no AVX2, in which case `block_transpose_f32` never calls it and
+/// every tile goes through the byte loop.
+fn avx2_tile() -> Option<TileF32> {
+    #[cfg(target_arch = "x86_64")]
+    {
+        static K: OnceLock<Option<TileF32>> = OnceLock::new();
+        *K.get_or_init(|| {
+            if is_x86_feature_detected!("avx2") {
+                Some(avx2::tile_f32)
+            } else {
+                None
+            }
+        })
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        None
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+mod avx2 {
+    use std::arch::x86_64::*;
+
+    /// Transpose an 8x8 f32 tile whose origin is `src` into `dst`.
+    ///
+    /// 8 loads, 24 shuffles, 8 stores for 64 elements. The byte-at-a-time tile it
+    /// replaces did 64 separate 4-byte moves, which is why the hot
+    /// `[1,3,133,64]` transpose ran at 2.3 GB/s against ~30 GB/s of available
+    /// bandwidth: it was bound by instruction count, not by memory. A transpose
+    /// has no arithmetic, so the entire win is issuing fewer instructions per
+    /// element. Row strides (`srs` in the source, `drs` in the destination) are
+    /// in elements.
+    #[target_feature(enable = "avx2")]
+    pub unsafe fn tile_f32(src: *const u8, dst: *mut u8, srs: usize, drs: usize) {
+        let s = src as *const f32;
+        let d = dst as *mut f32;
+        let a0 = _mm256_loadu_ps(s);
+        let a1 = _mm256_loadu_ps(s.add(srs));
+        let a2 = _mm256_loadu_ps(s.add(2 * srs));
+        let a3 = _mm256_loadu_ps(s.add(3 * srs));
+        let a4 = _mm256_loadu_ps(s.add(4 * srs));
+        let a5 = _mm256_loadu_ps(s.add(5 * srs));
+        let a6 = _mm256_loadu_ps(s.add(6 * srs));
+        let a7 = _mm256_loadu_ps(s.add(7 * srs));
+
+        // Interleave rows pairwise, combine the pairs, then cross the 128-bit
+        // lane. `unpack*` and `shuffle` both act within a lane, so the final
+        // `permute2f128` is what actually moves elements between the halves.
+        let t0 = _mm256_unpacklo_ps(a0, a1);
+        let t1 = _mm256_unpackhi_ps(a0, a1);
+        let t2 = _mm256_unpacklo_ps(a2, a3);
+        let t3 = _mm256_unpackhi_ps(a2, a3);
+        let t4 = _mm256_unpacklo_ps(a4, a5);
+        let t5 = _mm256_unpackhi_ps(a4, a5);
+        let t6 = _mm256_unpacklo_ps(a6, a7);
+        let t7 = _mm256_unpackhi_ps(a6, a7);
+
+        let u0 = _mm256_shuffle_ps(t0, t2, 0x44);
+        let u1 = _mm256_shuffle_ps(t0, t2, 0xEE);
+        let u2 = _mm256_shuffle_ps(t1, t3, 0x44);
+        let u3 = _mm256_shuffle_ps(t1, t3, 0xEE);
+        let u4 = _mm256_shuffle_ps(t4, t6, 0x44);
+        let u5 = _mm256_shuffle_ps(t4, t6, 0xEE);
+        let u6 = _mm256_shuffle_ps(t5, t7, 0x44);
+        let u7 = _mm256_shuffle_ps(t5, t7, 0xEE);
+
+        // Destination row c is source column c, so each store is a contiguous run
+        // of 8 floats taken from 8 different source rows.
+        _mm256_storeu_ps(d, _mm256_permute2f128_ps(u0, u4, 0x20));
+        _mm256_storeu_ps(d.add(drs), _mm256_permute2f128_ps(u1, u5, 0x20));
+        _mm256_storeu_ps(d.add(2 * drs), _mm256_permute2f128_ps(u2, u6, 0x20));
+        _mm256_storeu_ps(d.add(3 * drs), _mm256_permute2f128_ps(u3, u7, 0x20));
+        _mm256_storeu_ps(d.add(4 * drs), _mm256_permute2f128_ps(u0, u4, 0x31));
+        _mm256_storeu_ps(d.add(5 * drs), _mm256_permute2f128_ps(u1, u5, 0x31));
+        _mm256_storeu_ps(d.add(6 * drs), _mm256_permute2f128_ps(u2, u6, 0x31));
+        _mm256_storeu_ps(d.add(7 * drs), _mm256_permute2f128_ps(u3, u7, 0x31));
+    }
+}
+
+/// f32 blocked transpose: 8x8 tiles through the AVX2 kernel, with the ragged
+/// bottom band and right column done a element at a time.
+///
+/// `[1,3,133,64]` leaves a 5-row band below 16 full tiles and no right column,
+/// so the edge work is ~4% of the plane. With no AVX2 the whole thing takes the
+/// byte loop, i.e. the pre-SIMD behaviour.
+fn block_transpose_f32(src: &[u8], dst: &mut [u8], rows: usize, cols: usize, batches: usize) {
+    const T: usize = 8;
+    let kernel = avx2_tile();
+    let plane_src = rows * cols * 4;
+    let plane_dst = cols * rows * 4;
+    for bi in 0..batches {
+        let s = &src[bi * plane_src..bi * plane_src + plane_src];
+        let d = &mut dst[bi * plane_dst..bi * plane_dst + plane_dst];
+        // Full tiles cover the top-left `rdone x cdone` block; the rest is edge.
+        let (rdone, cdone) = match kernel {
+            Some(_) => (rows - rows % T, cols - cols % T),
+            None => (0, 0),
+        };
+        if let Some(f) = kernel {
+            let sb = s.as_ptr();
+            let db = d.as_mut_ptr();
+            let mut r0 = 0;
+            while r0 < rdone {
+                let mut c0 = 0;
+                while c0 < cdone {
+                    // Tile origin in each plane; the kernel applies its own strides.
+                    let tp = sb.wrapping_add((r0 * cols + c0) * 4);
+                    let tq = db.wrapping_add((c0 * rows + r0) * 4);
+                    unsafe { f(tp, tq, cols, rows) };
+                    c0 += T;
+                }
+                r0 += T;
+            }
+        }
+        for r in 0..rows {
+            for c in 0..cols {
+                if r < rdone && c < cdone {
+                    continue;
+                }
+                let si = (r * cols + c) * 4;
+                let di = (c * rows + r) * 4;
+                d[di..di + 4].copy_from_slice(&s[si..si + 4]);
+            }
         }
     }
 }
