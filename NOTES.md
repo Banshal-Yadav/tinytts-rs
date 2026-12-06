@@ -555,9 +555,9 @@ All 15 test suites pass. `enc_nodes` reports 368 nodes compared, 0 divergent.
 
 ## 10. Encoder elementwise paths: the first measured encoder win
 
-Motivation: cloning a 10 s clip took 15.3 s, and 7.3 s of that was the
-`mimi_encoder`. `encprof` attributed 13.4% of the encoder to five `Where` nodes
-and 12.1% to five `Add` nodes, all shaped `[1,8,2000,2000]`.
+Motivation: cloning a 10 s clip took 15.3 s in the pre-optimization profile, and
+7.3 s of that was the `mimi_encoder`. `encprof` attributed 13.4% of the encoder to
+five `Where` nodes and 12.1% to five `Add` nodes, all shaped `[1,8,2000,2000]`.
 
 The defect was in `elem::where_`. It resolved all three operands through a
 broadcast-offset closure that recomputed the multi-index with two integer
@@ -586,7 +586,8 @@ baked from a worktree with identical instrumentation):
 | after | 6345 ms | 6130 ms | 6742 ms |
 
 1.37x. Per-op under the same A/B: `Where` 1350 -> 138 ms, `Add` 1280 -> 84 ms,
-`IsNaN` 501 -> 47 ms, `And` 292 -> 83 ms. Full cloning path 10.6 -> 8.6 s.
+`IsNaN` 501 -> 47 ms, `And` 292 -> 83 ms. Full cloning path 10.6 -> 8.6 s (same
+4-sentence line; a later run of the same path measures 7.97 s, encoder 5.30 s).
 
 A correction worth keeping: the first version of this change was reported as
 "10.8 -> 5.5 s (1.96x)" from runs in two different sessions. Rule 11 exists

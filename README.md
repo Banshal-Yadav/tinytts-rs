@@ -176,26 +176,34 @@ Type sentences, press Enter, hear audio immediately. Ctrl+C to quit.
 
 **Features:**
 - Model + G2P loaded once at startup (~12 ms)
-- Chunks at sentence/comma boundaries (~80 tokens max)
-- Overlapped synthesis + playback via lock-free ring buffer
+- Chunks at sentence/clause boundaries, 40 content tokens per chunk by default
+- Renders the whole line to one buffer, then plays it, so playback cannot underrun
 - Auto-resamples 24 kHz → device rate, mono → stereo interleave
-- 10 ms crossfade between chunks (no clicks)
-- Per-line metrics: first-audio latency, synth time, RTF, RSS
+- 10 ms overlap-add at each chunk join (no clicks)
+- Per-line metrics: synth time, RTF, playback gaps, RSS
 
-**Example session:**
+**Example session** (this is the binary's own output, trimmed):
 ```
-[live] model loaded in 12.3 ms
-[live] warm-up done
+[live] model loaded in 17.3 ms (nodes=2521, inits=515)
 [live] ready. Type sentences and press Enter. Ctrl+C to quit.
 
-> Hello world.
-[live] line 1: first audio at 147 ms (chunk 1/1)
-[live] line 1 done: g2p=4.8ms synth=147ms audio=1.43s RTF=9.7x rss=54MB peak=64MB
+Hello world.
+[live]   chunk 1/1: 15 tokens -> 34200 frames (1.43s) in 118.5 ms
+[live] line 1: 1 chunks, 1.43s of audio synthesised in 118.6 ms (RTF=12.02x), playing
+[live] line 1 done: g2p=2.8ms synth=118.6ms audio=1.43s RTF=12.02x play=1.73s block=10.0ms cb=173 gap_max=10.9ms starved=0 rss=62.5MB peak=71.2MB
 
-> This is a longer sentence. It gets split into chunks.
-[live] line 2: first audio at 2.9 s (chunk 1/2)
-[live] line 2 done: g2p=6.5ms synth=565ms audio=7.18s RTF=12.7x rss=56MB peak=81MB
+This is a longer sentence. It gets split into chunks.
+[live]   chunk 1/2: 28 tokens -> 52200 frames (2.17s) in 161.7 ms
+[live]   chunk 2/2: 33 tokens -> 47400 frames (1.98s) in 154.1 ms
+[live] line 2: 2 chunks, 4.14s of audio synthesised in 316.0 ms (RTF=13.10x), playing
+[live] line 2 done: g2p=0.0ms synth=316.0ms audio=4.14s RTF=13.10x play=4.44s block=10.0ms cb=443 gap_max=11.1ms starved=0 rss=64.3MB peak=76.1MB
 ```
+
+`starved` counts callbacks the engine requested more than 3 block durations late,
+and `gap_max` is the worst gap between two consecutive requests. Both stay at zero
+or near one block here. Feeding the model one chunk at a time used to underrun, so
+playback now starts only after the whole line is rendered; `LIVE.md` records the
+tradeoff.
 
 See [`LIVE.md`](LIVE.md) for full documentation, options, and architecture.
 
@@ -221,13 +229,14 @@ cargo build --release --example pocket
     --ref ..\pocket_bundle\voice\ref.wav
 ```
 
-Measured on the same laptop, single thread:
+Measured on the same laptop, single thread, `pocket_bundle/voice/ref.wav`
+(10.0 s) as the reference and a 4-sentence line producing 11.52 s of audio:
 
 | | value |
 |---|---|
-| reference clip (10 s) → primed voice state | 7.3 s |
-| synthesis, 9.92 s of audio | 3.55 s (2.8x realtime) |
-| full path, clip → WAV | 15.3 s |
+| reference clip (10 s) → primed voice state | 5.30 s |
+| synthesis, 11.52 s of audio | 2.66 s (4.3x realtime) |
+| full path, clip → WAV | 7.97 s |
 | envelope correlation vs ONNX Runtime | 0.9182 |
 
 The bundle (5 ONNX graphs + tokenizer, ~25 MB) is a third-party download and is
@@ -455,8 +464,9 @@ Plus four fused ops the graph rewriter creates: `Dequant`, `ElemChain`,
   on other platforms the runtime reports 0.
 - **English only**, one voice, American pronunciation. The voice is baked into
   the weights; there is no style or speaker input.
-- **512-token cap** per chunk (~30 s of audio). Longer input is split at
-  sentence boundaries; a single sentence longer than 512 tokens is rejected.
+- **510 content tokens per chunk** (~30 s of audio; the input table is 512 slots
+  and BOS/EOS take two). Longer input is split at sentence boundaries; a single
+  sentence past the cap is rejected rather than truncated.
 
 ## Why this runtime
 
