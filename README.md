@@ -1,5 +1,7 @@
 # tinytts-rs
 
+[![CI](https://github.com/Banshal-Yadav/tinytts-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/Banshal-Yadav/tinytts-rs/actions/workflows/ci.yml)
+
 ![tinytts-rs banner](assets/TinyTTS-RS-Signal-Synthesis-Banner.png)
 
 A from-scratch ONNX inference runtime in Rust, specialized for one model: a
@@ -499,6 +501,12 @@ cargo test --release
 
 **88 tests** (`cargo test --release --workspace`): 38 in `tinytts-g2p`, and 50 in
 `tinytts-rs` (4 unit tests plus 46 integration tests across 14 suites).
+
+CI runs build, test and `clippy -D warnings` on `windows-latest` and
+`ubuntu-latest`, plus a third job that builds `--locked` on the pinned toolchain in
+`rust-toolchain.toml`. See [`.github/workflows/ci.yml`](.github/workflows/ci.yml).
+Suites that need the model or the golden tensors skip with a message rather than
+fail, so a bare clone is green.
 
 The Pocket-TTS suites need golden tensors too, but skip cleanly (with a message
 naming the missing file) when the bundle is absent, so a bare clone stays green:
