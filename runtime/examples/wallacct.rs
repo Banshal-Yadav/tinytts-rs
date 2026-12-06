@@ -71,6 +71,16 @@ mod mem {
     }
 }
 
+#[cfg(not(windows))]
+mod mem {
+    pub fn peak() -> f64 {
+        0.0
+    }
+    pub fn page_faults() -> u64 {
+        0
+    }
+}
+
 fn main() {
     let ids: Vec<i64> = std::env::args()
         .skip(1)

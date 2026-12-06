@@ -64,6 +64,16 @@ mod mem {
     }
 }
 
+#[cfg(not(windows))]
+mod mem {
+    pub fn rss_mb() -> f64 {
+        0.0
+    }
+    pub fn peak_mb() -> f64 {
+        0.0
+    }
+}
+
 fn main() {
     println!("start                       rss={:6.1} MB", mem::rss_mb());
 

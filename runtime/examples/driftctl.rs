@@ -51,6 +51,11 @@ fn cpu_secs() -> f64 {
     }
 }
 
+#[cfg(not(windows))]
+fn cpu_secs() -> f64 {
+    0.0
+}
+
 fn work(iters: u64) -> u64 {
     let mut acc: u64 = 0x9E3779B97F4A7C15;
     for i in 0..iters {

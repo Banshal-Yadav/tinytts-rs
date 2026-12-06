@@ -64,6 +64,16 @@ mod mem {
     }
 }
 
+#[cfg(not(windows))]
+mod mem {
+    pub fn rss() -> f64 {
+        0.0
+    }
+    pub fn peak() -> f64 {
+        0.0
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let ids: Vec<i64> = if args.is_empty() {
