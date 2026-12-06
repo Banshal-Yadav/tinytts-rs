@@ -52,6 +52,24 @@ fn golden_ready() -> bool {
     true
 }
 
+/// `true` when the Pocket-TTS bundle is present.
+///
+/// The frame-loop golden tensors are committed but the bundle is a third-party
+/// download, so on a bare clone these tests have the fixture and not the graphs.
+/// They must skip rather than panic on `Bundle::load`, which would read as a
+/// regression in a checkout that was never set up.
+fn bundle_ready() -> bool {
+    let p = format!("{}/../pocket_bundle", env!("CARGO_MANIFEST_DIR"));
+    if std::path::Path::new(&p).exists() {
+        return true;
+    }
+    eprintln!(
+        "SKIP: Pocket-TTS bundle not found at {p}.\n      \
+         Download ken107/pocket-tts-onnx, tag english_2m_refl_2026-10, into pocket_bundle/."
+    );
+    false
+}
+
 /// Per-chunk facts the loop must reproduce, read from `frame_loop.json`.
 struct ChunkStat {
     text: String,
@@ -164,7 +182,7 @@ fn npy_to_t(n: &Npy, dt: tinytts::onnx::Dt) -> T {
 
 #[test]
 fn frame_loop_matches_reference() {
-    if !golden_ready() {
+    if !golden_ready() || !bundle_ready() {
         return;
     }
     if !std::path::Path::new(&repo_path("voice_real")).exists() {
@@ -343,7 +361,7 @@ fn stopping_frame_is_not_emitted() {
 /// one. A fixed ceiling would make this equal, which is the old behaviour.
 #[test]
 fn frame_budget_scales_with_tokens() {
-    if !golden_ready() {
+    if !golden_ready() || !bundle_ready() {
         return;
     }
     let g = golden();
