@@ -10,7 +10,8 @@ A from-scratch ONNX inference runtime in Rust, specialized for one model: a
 **Zero dependencies for core inference.** No `ort`, no `tract`, no ONNX Runtime, no Python at run
 time. The protobuf reader, graph loader, tensor type and all 56 op kernels are
 implemented in this repository. The `tinytts` binary links no crates at all; the
-`tinytts-live` binary adds `cpal` + `winapi` for audio output.
+`tinytts-live` binary adds `cpal` + `winapi` for audio output and the G2P front
+end, whose embedded pronunciation lexicon is 14.3 MB of its 15 MB.
 
 ## What it is and is not
 
@@ -210,8 +211,10 @@ tradeoff.
 
 See [`LIVE.md`](LIVE.md) for full documentation, options, and architecture.
 
-`tinytts-live` is a separate binary (15 MB) that adds `cpal` + `winapi` for audio
-output. The core `tinytts` binary stays at 759 KB and depends on neither.
+`tinytts-live` is a separate binary (15 MB). Almost all of that is the G2P
+pronunciation lexicon (`g2p/src/lexicon.bin`, 14.3 MB, embedded with
+`include_bytes!`); `cpal` + `winapi` add under 1 MB on top. The core `tinytts`
+binary links neither and stays at 759 KB.
 
 ## Voice cloning (separate model)
 
