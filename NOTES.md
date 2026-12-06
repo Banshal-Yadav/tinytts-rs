@@ -601,3 +601,85 @@ silently cover for it.
 What is left: `Conv` is now the top encoder cost at ~1.8 s of the 6.3 s. It
 already runs the AVX2 `sgemm` via `conv_im2col`; the unvectorized part is the
 im2col panel build. Nothing depends on it being done.
+
+
+## 11. Synth is now the bottleneck, and Transpose was 23% of it
+
+The encoder work in section 10 left synthesis untouched, and synthesis is what
+runs once per sentence instead of once per voice. Fresh profile
+(`pocketprof --reps 5`, current tree):
+
+| phase | ms | calls | ms/call | % of loop |
+|---|---|---|---|---|
+| `mimi_decoder` | 200.8 | 2 | 100.4 | **50.1%** |
+| `flow_lm_main` | 175.1 | 21 | 8.3 | **43.7%** |
+| `flow_lm_main(text)` | 11.3 | 1 | 11.3 | 2.8% |
+| `flow_lm_flow` | 11.1 | 20 | 0.56 | 2.8% |
+| TOTAL | 398.2 | | | |
+
+20.05 ms/frame against an 80 ms budget, 3.99x realtime.
+
+Top op, both graphs combined: **`Transpose` 92.43 ms, 50.8% of `flow_lm_main` and
+23% of the whole frame loop.** The nodes are `[1,3,133,64] perm [0,1,3,2]` -
+attention `K^T` - 40 of them per frame at 109 ns each.
+
+### The kernel was indexed, not bandwidth-bound
+
+`shape::transpose` recomputed an r-dimensional output index with one integer
+division per dimension per element, then stored one element at a time:
+
+```rust
+for d in 0..r { idx[d] = rem / os[d]; rem %= os[d]; }
+...
+out.dm()[oi*esz..(oi+1)*esz].copy_from_slice(&x.d[xoff*esz..(xoff+1)*esz]);
+```
+
+On `[1,3,133,64]` that is four divisions per element *and* a store that hops
+`rows*esz` bytes, so nearly every store lands in a cold destination line while
+the source sweeps linearly. 43,840 elements is 175 KB, so the whole thing fits in
+L2 - this was never a bandwidth problem, which is exactly what the old harness
+comment claimed it had established.
+
+`plain_transpose_2d` now recognises "identity prefix, then swap the trailing two
+axes" and hands the shape to `block_transpose`, a 16x16 tiled walk. Each store
+writes 16 contiguous f32 along a row that is already open. Every other perm,
+every dtype with `esz <= 1`, and every rank-1 input keeps the general loop.
+
+### Measurement
+
+Microbench (`examples/trbench`, general loop embedded as the baseline):
+
+```
+[1,3,133,64] [0,1,3,2]   406.89 -> 66.52 us   6.12x
+[1,3,64,133] [0,1,3,2]   371.62 -> 75.93 us   4.89x
+[1,160,274]  [0,2,1]     601.81 -> 151.03 us  3.98x
+[1,52,192]   [0,2,1]     112.19 -> 32.30 us   3.47x
+[1,76,1096]  [0,2,1]    1319.12 -> 503.43 us  2.62x
+```
+
+maxdiff 0.0 on every case. A permutation is either exact or wrong; there is no
+tolerance here.
+
+In-graph, three interleaved runs per side: `Transpose` **102.78-147.56 ->
+60.25-71.87 ms**. The whole-frame A/B (6 rounds) was 24.25 -> 20.91 ms/frame p50,
+which points the right way but is inside this machine's noise (§6), so it is
+reported and not leaned on.
+
+### The old trbench was not measuring anything
+
+Its two columns were `shape::transpose` on an F32 tensor and the same call on an
+I32 copy, on the theory that the second would decline a fast path. There was no
+fast path to decline, so **both columns ran the identical general loop** and the
+`0.66x`-`1.27x` spread around 1.0 was pure noise. The header comment ("a
+specialized fast path measured no better than the general one") was a conclusion
+drawn from comparing code to itself, and it kept this op off the table. The
+harness now embeds the general loop verbatim; a case that correctly bypasses the
+fast path reports 1.26x, which is the honest noise floor to compare against.
+
+### Gates
+
+Unchanged, and checked individually: `enc_gate` 37.68 dB, `enc_nodes` 0
+divergent, `pocket_diff` 0 failed, cloned WAV byte-identical (peak 0.495, rms
+0.0429). `tests/transpose.rs` (6 tests) differentials against the embedded
+general loop and includes non-trailing-pair perms that must bypass the fast path
+plus an F64 case that must stay on it. Suite 47/47, clippy clean.
