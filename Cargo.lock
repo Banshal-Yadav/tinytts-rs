@@ -663,11 +663,11 @@ dependencies = [
 
 [[package]]
 name = "tinytts-g2p"
-version = "0.1.0"
+version = "0.2.0"
 
 [[package]]
 name = "tinytts-rs"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "cpal",
  "tinytts-g2p",

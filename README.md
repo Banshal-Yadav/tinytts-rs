@@ -38,7 +38,7 @@ difference between "runs anywhere" and "runs where the Visual C++ runtime alread
 is". Check it with any PE inspector: `dumpbin /dependents tinytts.exe`.
 
 No Rust? Grab the prebuilt Windows binary from
-[Releases](https://github.com/Banshal-Yadav/tinytts-rs/releases) (272 KB zip).
+[Releases](https://github.com/Banshal-Yadav/tinytts-rs/releases) (385 KB zip).
 
 ## Hear it
 
