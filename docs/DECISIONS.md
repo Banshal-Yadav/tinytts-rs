@@ -136,9 +136,8 @@ reason rule 4 exists.
 
 ## 6. Retrying a failing chunk makes the output worse, so it was removed
 
-Nine of ten reference clips cannot terminate a chunk mid-utterance; the model
-never emits the end-of-speech frame and the chunk runs to its full budget. The
-obvious fix is to detect that and retry.
+Nine of ten reference clips render a chunk 1.67x to 2.43x the length the text
+warrants, and one renders it 2.80x. The obvious fix is to detect that and retry.
 
 It was implemented and measured. It fired correctly and made things worse: the
 retry also failed, and the cost was 2 to 3x.
@@ -222,3 +221,39 @@ metric or a listener, and correlation is not a substitute.
 | Batch the LSTM gates | failed the 3% bar once the input projection was batched; the remaining win did not justify the complexity. |
 | `HashMap` dispatch rewrite | measured first. Dispatch is 14.5 ms of a 498 ms synthesis, 2.9%. Cost is kernel-bound, so this optimizes the wrong thing. |
 | EOS retry and pre-flight probe | see entry 6. |
+
+## 11. The stop frame moves; it does not go missing
+
+The README and `NOTES.md` long said that on nine of ten reference clips the model
+"never emits the end-of-speech frame" and the chunk "runs to its full budget".
+The ratio in that sentence is right and the mechanism is wrong, which is the worse
+combination because it survives a casual check.
+
+`scripts/verify/eos_margin.py` reports the peak logit per clip, and it fires on
+nine of the ten:
+
+| clip | stop frame | audio | ratio |
+|---|---:|---:|---:|
+| claude | 28 | 2.48 s | 1.03 |
+| claude_5s | 26 | 2.32 s | 0.97 |
+| tuco-deep | 47 | 4.00 s | 1.67 |
+| elon, heisenberg, michael, tony, tuco-angry | 52 | 4.40 s | 1.83 |
+| madhur | 63 | 5.28 s | 2.20 |
+| philosopher | 70 | 5.84 s | 2.43 (crosses by +0.66) |
+| satish | never | 6.72 s | 2.80 |
+
+Nine of ten clips cross the threshold; the raw debug line for `elon` reads
+`logit=+11.5336 threshold=-1.0000 eos_step=Some(52)`, while `philosopher` clears it
+by only `+0.656` and is the clip whose verdict moves between runs. What the clip
+changes is when the stop lands, and a late stop overshoots exactly as a missing
+one does. Only `satish` is the case the old text described, and `eos_margin.py`
+had been reporting that correctly all along as `ran to budget 1 (9%)`; the range
+1.67x to 2.43x was read off `ref_audit.py`, which reports a length ratio and not a
+reason, without checking which branch produced it.
+
+The correction matters beyond bookkeeping. The old wording explains a missing
+signal, which invites a threshold change or a reseed. The real behaviour is a
+well-formed signal at the wrong time, which no threshold can fix, and that is
+consistent with the removed retry in entry 6 and with the pre-flight probe that
+predicted the failure backwards. The failure still reproduces under ONNX Runtime,
+so it is the model's, not the runtime's.

@@ -1,11 +1,15 @@
 """Audit every reference clip with one short probe line.
 
 Answers "which of these clips is usable" in one run, before generating minutes of
-audio. A 9-word probe line should come out near 2.3 s (about 3.9 words/s). If a
-clip instead produces the full frame budget (6.7 s here), the model never chose
-to stop and the audio is a runaway: same words, 3x too long, and it does not
-improve with a longer or shorter clip (measured: `satish` gives 6.72 s at every
-length from 2 s to 20 s).
+audio. A 9-word probe line should come out near 2.4 s (about 3.9 words/s); a clip
+whose end-of-speech frame lands late instead produces the full frame budget (6.7 s
+here), and the surplus frames read as babble.
+
+What varies between clips is *when* the end-of-speech frame fires, not whether it
+fires. Measured: `claude` stops at frame 28 (1.03x), eight further clips stop
+between frame 47 and 70 (1.67x to 2.43x), and only `satish` never crosses the
+threshold at all (2.80x). The stop frame does not move with clip length
+(measured: `satish` gives 6.72 s at every length from 2 s to 20 s).
 
 `worst` is `audio_s / expected_s`, so 1.0 is ideal and ~2.9 means it ran to
 budget. That ratio, not clip length, is what predicts a bad render.

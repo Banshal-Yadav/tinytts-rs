@@ -84,11 +84,18 @@ Each entry is hypothesis, measurement, outcome:
   single session. Applying that rule to my own earlier work cut the reported
   encoder win from 1.96x to 1.37x, and the README carried the smaller number.
 - **An optimization that was correct and made things worse.** Retrying a chunk
-  when the model fails to emit its end-of-speech frame fired exactly as designed
-  and cost 2 to 3x, because the retry also failed. Reverted. A cheaper version
-  that tried to predict the failure from one probe frame does not predict it:
-  probe readings of -2.53 succeeded 0/3 times and +0.66 failed 3/3. Reverted, with
-  the numbers kept so it is not rebuilt.
+  when the model does not stop where it should fired exactly as designed and cost
+  2 to 3x, because the retry also failed. Reverted. A cheaper version that tried to
+  predict the failure from one probe frame does not predict it: probe readings of
+  -2.53 succeeded 0/3 times and +0.66 failed 3/3. Reverted, with the numbers kept
+  so it is not rebuilt.
+- **A right number with the wrong reason attached.** For a long time the docs said
+  the end-of-speech frame is *never emitted* on nine of ten reference clips and the
+  chunk runs to its full budget. The length ratios were real; the mechanism was not.
+  The frame does fire on nine of ten clips, at frame 47 to 70 instead of 28, and
+  only `satish` never crosses. A late stop overshoots exactly as a missing one
+  does, so no threshold change can fix it, which is why the retry above failed.
+  Caught by re-reading the raw per-frame logits instead of trusting the summary.
 - **What the gates cannot tell you.** Every test here answers "does our arithmetic
   match ONNX Runtime". When the cloned audio was called robotic, the useful
   evidence was a control: ONNX Runtime's own output was judged similar and not
@@ -160,7 +167,7 @@ let ids = g2p_ids("The quick brown fox jumps over the lazy dog.");
 
 ## Live Streaming TTS (`tinytts-live`)
 
-A separate binary that loads model + G2P once, reads stdin line-by-line, and streams audio directly to speakers — no files, no external players.
+A separate binary that loads model + G2P once, reads stdin line-by-line, and streams audio directly to speakers, no files and no external players.
 
 ```bash
 cd runtime
@@ -234,13 +241,14 @@ and the Paradee runtime is unaffected.
 ### Getting a usable clone: the reference clip decides
 
 Cloning quality here is a property of the reference clip, not of the text, and
-most clips do not work. The frame loop stops a chunk when the model emits the
-end-of-speech frame; on 9 of 10 clips tested it never does mid-utterance and the
-chunk runs to its full frame budget, so the output is 1.67x to 2.80x the
-expected length and reads as babble. `claude` is the one clip that terminates
-(1.03x). That is the whole difference between the coherent output and the rest,
-and it reproduces in ONNX Runtime, so it is the model's behaviour and not the
-runtime's.
+most clips do not work. A chunk ends when the model emits the end-of-speech
+frame, and what the clip changes is *when* that frame lands. `claude` stops at
+frame 28, and its audio is 1.03x the length the words warrant. The eight other
+source clips that stop land at frame 47 to 70 instead, so the output is 1.67x to
+2.43x too long and the surplus frames read as babble. `satish` is the one clip
+that never crosses the threshold and runs its full budget, 2.80x. That is the
+whole difference between the coherent output and the rest, and it reproduces in
+ONNX Runtime, so it is the model's behaviour and not the runtime's.
 
 ```
 python scripts/verify/ref_audit.py        # ratio per clip; ~1.0 is usable
