@@ -26,8 +26,10 @@ pub struct Exec {
     /// `account` mode still uses one timer per phase, keeping the phase numbers
     /// additive against the measured wall rather than against instrumented nodes.
     pub account: bool,
-    /// (kernel_ns, dispatch_ns, dequant_ns) accumulated when `account` is set.
-    pub acct: [u64; 3],
+    /// (kernel_ns, dispatch_ns, dequant_ns, node_count) accumulated when
+    /// `account` is set. Slot 3 is the node-invocation count, so a per-node mean
+    /// is `acct[0] / acct[3]` without a separate counter.
+    pub acct: [u64; 4],
     /// Per-op-type (bytes allocated, allocation count) when `account` is set.
     pub acct_alloc: HashMap<String, (u64, u64)>,
     /// Per-op-type kernel nanoseconds when `account` is set. Only ops in
@@ -103,7 +105,7 @@ impl Exec {
             profile: false,
             free_dead: false,
             account: false,
-            acct: [0; 3],
+            acct: [0; 4],
             acct_alloc: HashMap::new(),
             acct_op: HashMap::new(),
             acct_expensive: std::collections::HashSet::new(),
@@ -307,6 +309,9 @@ impl Exec {
             } else {
                 None
             };
+            if account {
+                self.acct[3] += 1;
+            }
             for (i, o) in node.outs.iter().enumerate() {
                 if o.is_empty() {
                     continue;

@@ -683,3 +683,94 @@ divergent, `pocket_diff` 0 failed, cloned WAV byte-identical (peak 0.495, rms
 0.0429). `tests/transpose.rs` (6 tests) differentials against the embedded
 general loop and includes non-trailing-pair perms that must bypass the fast path
 plus an F64 case that must stay on it. Suite 47/47, clippy clean.
+
+## 12. `Transpose` again: the fast path was real, but it was the wrong node
+
+Section 11 claimed a blocked transpose fast path took the op from 97 ms to
+58 ms. Both numbers were correct and neither was the cost. Re-measuring after
+that commit put `Transpose` back at 82 ms of `flow_lm_main`, and the per-call
+figure was ~101 us: the *pre*-fast-path kernel number. The reason is that the
+hot nodes are not the ones the fast path recognised.
+
+`plain_transpose_2d` only accepts a trailing-pair swap, i.e. perm `[0,1,3,2]`
+on `[1,3,133,64]`. Instrumenting `transpose` to print each distinct
+`(dtype, dims, perm)` once per process showed what the graph actually runs in
+`flow_lm_main`, 21 frames per synthesis:
+
+    [1, N, 1, 64]  perm [0,2,1,3]     <- dominant, N = 1..133
+    [1, 3, N, 64]  perm [0,1,3,2]
+
+The `[1,N,1,64] [0,2,1,3]` family swaps a length-1 axis with a length-N axis,
+which moves no data at all, and it never reached the blocked path because the
+perm is not a trailing-pair swap. It fell through to the general loop, which
+pays two integer divisions and a modulus per output element to perform a
+memcpy.
+
+### What actually fixed it
+
+Two independent things, and the second is the one that mattered:
+
+1. `transpose` now detects a layout-identity permutation and returns an alias.
+   An axis of length 1 carries no information, and a contiguous offset is
+   unchanged when the surviving axes (dims > 1) keep their relative order,
+   because a stride is the product of the dims that follow and a size-1 dim
+   contributes 1 wherever it sits. For `[1,N,1,64] [0,2,1,3]` the strides match
+   exactly, so `out.d = x.d.clone()` (an `Arc` bump, not a copy) is the answer.
+2. The f32 `block_transpose` now runs an 8x8 AVX2 tile kernel (8 loads, 24
+   shuffles, 8 stores per 64 elements) instead of 64 separate 4-byte moves. This
+   is genuinely faster in isolation, 85.3 -> 13.3 us on `[1,3,133,64]`, bit-exact.
+
+Only (1) moved the end-to-end number. With (2) alone, in-graph `Transpose` was
+84 ms before and 81 ms after: the op was never bound by the copy, it was bound
+by the index arithmetic in front of the copy. That is the same class of mistake
+as section 11 and it is worth stating plainly: I optimised the kernel that the
+profile named without first checking that the profile's name mapped onto the
+code I was changing.
+
+### Measured (interleaved A/B, 6 rounds x 3 reps, one session)
+
+`scripts/bench/pocket_ab.py` alternates the two binaries process-by-process and
+reports paired ratios. A = 16x16 byte tiles, B = identity collapse + AVX2 tile:
+
+    clean          p50 0.470s -> 0.419s   ratio 0.891   (paired mean 0.882)
+    ms/frame       p50 21.38  -> 19.05    ratio 0.891
+    flow_lm_main   p50 187.3  -> 134.8    ratio 0.720
+    Transpose op   p50 83.9   -> ~8.3     ~0.10 (the op all but disappears)
+
+`flow_lm_main` is the target: 187 -> 135 ms, 28% off the largest graph in the
+frame loop, and 12% off the whole synthesis (0.470 -> 0.419 s for 1.76 s of
+audio, 22-23 frames).
+
+### Two measurements that disagree, and which to believe
+
+The microbench said 6.4x on the op; the interleaved A/B said 0.99x, i.e. the
+whole change did nothing. Rule 11 says trust the A/B, and it was right: the
+microbench was measuring a kernel the frame loop never called. When a per-op
+win does not appear end-to-end, suspect the mapping from op name to code before
+suspecting the benchmark.
+
+### Gates
+
+`gate.py` PASS on all three lengths (short corr 0.999999989, mid 0.999999963,
+long 0.999997833), `enc_gate` 37.68 dB unchanged, `enc_nodes`/`pocket_diff`
+clean, suite 50/50, clippy clean. `tests/transpose.rs` is now 9 tests and
+covers the identity collapse directly (`size_one_axis_swaps_are_copies`, the
+`[1,N,1,64] [0,2,1,3]` family plus three perms that must NOT take the copy
+path), the 8x8 tile boundaries, and large-plane round trips.
+
+### Step 0 of the speed plan: dispatch is not the problem
+
+Before any of the above, the plan's own step 0 was to measure `Exec` dispatch
+overhead, because `flow_lm_main` runs ~31-39k node evaluations per synthesis
+through a `HashMap<String, T>`. Measured with `examples/dispatchsplit.rs`
+(`Exec::acct` already splits kernel / dispatch / dequant per node):
+
+    flow      kernel 199.8 ms   dispatch 13.5 ms   dequant 16.0 ms   39552 evals (5.1 us/node)
+    decoder   kernel 231.6 ms   dispatch  1.0 ms   dequant  1.1 ms    1950 evals (118.8 us/node)
+
+Dispatch is 14.5 ms of a 498 ms synthesis, **2.9%**. The planned name->slot
+rewrite (`HashMap<String, T>` -> `Vec<Option<T>>`) could recover at most 2.6%,
+so it fails rule 10's 3% bar and is dropped. Specs 2 and 4-6 were ranked on the
+assumption that dispatch was the ceiling; that assumption is now measured false,
+and the remaining cost is kernel-bound in `mimi_decoder` (50%) and, until
+section 12, in this transpose path.

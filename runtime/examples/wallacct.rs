@@ -111,7 +111,7 @@ fn main() {
     alloc::reset();
     let pf0 = mem::page_faults();
     e.account = true;
-    e.acct = [0; 3];
+    e.acct = [0; 4];
     e.acct_min_ns = 1;
     let t_run0 = Instant::now();
     let outs = e.run_freeing(&m, feeds());
@@ -127,7 +127,7 @@ fn main() {
     e.acct_all = true;
     e.acct_nodes = true;
     e.account = true;
-    e.acct = [0; 3];
+    e.acct = [0; 4];
     let t_all0 = Instant::now();
     let _ = e.run_freeing(&m, feeds());
     let t_all = t_all0.elapsed();
