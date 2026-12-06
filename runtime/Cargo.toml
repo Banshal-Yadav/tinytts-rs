@@ -23,7 +23,7 @@ name = "tinytts-live"
 path = "src/live.rs"
 
 [dependencies]
-cpal = { version = "0.15", features = ["jack"] }
+cpal = { version = "0.15" }
 tinytts-g2p = { path = "../g2p" }
 winapi = { version = "0.3", features = ["psapi", "processthreadsapi", "winbase"] }
 
