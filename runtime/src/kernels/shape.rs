@@ -49,6 +49,19 @@ pub fn transpose(x: &T, perm: &[i64]) -> T {
     let xs = strides(&x.dims);
     let os = strides(&od);
     let esz = x.dt.size();
+
+    // Fast path. Without it the general loop below recomputes `r` integer
+    // divisions per output element and stores one element at a time, so the
+    // destination line is thrashed for a whole source sweep. The hot nodes are
+    // `[1,3,133,64] perm [0,1,3,2]` (attention K^T, 40 per frame). Blocking it
+    // turns a scatter into a copy: a 16x16 tile stores 16 contiguous f32/row.
+    if esz > 1 {
+        if let Some((rows, cols, batches)) = plain_transpose_2d(&x.dims, &p2, xr) {
+            block_transpose(&x.d, out.dm(), esz, rows, cols, batches);
+            return out;
+        }
+    }
+
     let mut idx = vec![0usize; r];
     for oi in 0..out.len() {
         let mut rem = oi;
@@ -63,6 +76,69 @@ pub fn transpose(x: &T, perm: &[i64]) -> T {
         out.dm()[oi * esz..(oi + 1) * esz].copy_from_slice(&x.d[xoff * esz..(xoff + 1) * esz]);
     }
     out
+}
+
+/// Recognise "identity prefix, then swap the trailing two axes" and return
+/// `(rows, cols, batches)` for a batched 2-D transpose of contiguous planes.
+///
+/// Restricted to the shapes the models emit: every leading axis must map to
+/// itself, so the planes really are contiguous and a flat block copy is valid.
+/// Anything else returns `None` and the general path below stays the oracle.
+fn plain_transpose_2d(dims: &[usize], p2: &[i64], xr: usize) -> Option<(usize, usize, usize)> {
+    if xr < 2 {
+        return None;
+    }
+    let (a, b) = (xr - 2, xr - 1);
+    // The trailing two output axes are the input's trailing two, swapped.
+    if p2[b] != a as i64 || p2[a] != b as i64 {
+        return None;
+    }
+    for (i, p) in p2.iter().take(a).enumerate() {
+        if *p != i as i64 {
+            return None;
+        }
+    }
+    let rows = dims[a];
+    let cols = dims[b];
+    if rows == 0 || cols == 0 {
+        return None;
+    }
+    Some((rows, cols, dims[..a].iter().product()))
+}
+
+/// Blocked transpose of `batches` contiguous `rows x cols` planes, `esz` bytes
+/// per element.
+///
+/// Walks in 16x16 tiles so both the source row and the destination row being
+/// written are contiguous runs of 16 elements, which keeps every store landing
+/// in a line that is already open. A scalar double loop would stride the
+/// destination by `rows * esz` and miss on nearly every element.
+fn block_transpose(src: &[u8], dst: &mut [u8], esz: usize, rows: usize, cols: usize, batches: usize) {
+    const T: usize = 16;
+    let plane_src = rows * cols * esz;
+    let plane_dst = cols * rows * esz;
+    for bi in 0..batches {
+        let s = &src[bi * plane_src..bi * plane_src + plane_src];
+        let d = &mut dst[bi * plane_dst..bi * plane_dst + plane_dst];
+        let mut r0 = 0;
+        while r0 < rows {
+            let r1 = (r0 + T).min(rows);
+            let mut c0 = 0;
+            while c0 < cols {
+                let c1 = (c0 + T).min(cols);
+                for r in r0..r1 {
+                    for c in c0..c1 {
+                        // src[r][c] -> dst[c][r]
+                        let si = (r * cols + c) * esz;
+                        let di = (c * rows + r) * esz;
+                        d[di..di + esz].copy_from_slice(&s[si..si + esz]);
+                    }
+                }
+                c0 = c1;
+            }
+            r0 = r1;
+        }
+    }
 }
 
 pub fn slice(x: &T, starts: &[i64], ends: &[i64], axes: &[i64], steps: &[i64]) -> T {
