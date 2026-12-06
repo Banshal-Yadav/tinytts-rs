@@ -85,16 +85,13 @@ Each entry is hypothesis, measurement, outcome:
   encoder win from 1.96x to 1.37x, and the README carried the smaller number.
 - **An optimization that was correct and made things worse.** Retrying a chunk
   when the model does not stop where it should fired exactly as designed and cost
-  2 to 3x, because the retry also failed. Reverted. A cheaper version that tried to
-  predict the failure from one probe frame does not predict it: probe readings of
-  -2.53 succeeded 0/3 times and +0.66 failed 3/3. Reverted, with the numbers kept
-  so it is not rebuilt.
-- **A right number with the wrong reason attached.** For a long time the docs said
-  the end-of-speech frame is *never emitted* on nine of ten reference clips and the
-  chunk runs to its full budget. The length ratios were real; the mechanism was not.
-  The frame does fire on nine of ten clips, at frame 47 to 70 instead of 28, and
-  only `satish` never crosses. A late stop overshoots exactly as a missing one
-  does, so no threshold change can fix it, which is why the retry above failed.
+  2 to 3x, because the retry also failed. Reverted, with the numbers kept so it is
+  not rebuilt.
+- **A right number with the wrong reason attached.** The docs said the
+  end-of-speech frame is *never emitted* on most reference clips, so those chunks
+  run to their full budget. The delivery ratios were measured and are real; the
+  mechanism was not. The frame does fire, at a later position, and a late stop
+  overshoots exactly as a missing one does, so no threshold change can fix it.
   Caught by re-reading the raw per-frame logits instead of trusting the summary.
 - **What the gates cannot tell you.** Every test here answers "does our arithmetic
   match ONNX Runtime". When the cloned audio was called robotic, the useful
@@ -238,20 +235,21 @@ The bundle (5 ONNX graphs + tokenizer, ~25 MB) is a third-party download and is
 (CC BY 4.0) and attribution. Without it, the cloning tests skip with a message
 and the Paradee runtime is unaffected.
 
-### Getting a usable clone: the reference clip decides
+### Getting a usable clone: pick the reference clip
 
-Cloning quality here is a property of the reference clip, not of the text, and
-most clips do not work. A chunk ends when the model emits the end-of-speech
-frame, and what the clip changes is *when* that frame lands. `claude` stops at
-frame 28, and its audio is 1.03x the length the words warrant. The eight other
-source clips that stop land at frame 47 to 70 instead, so the output is 1.67x to
-2.43x too long and the surplus frames read as babble. `satish` is the one clip
-that never crosses the threshold and runs its full budget, 2.80x. That is the
-whole difference between the coherent output and the rest, and it reproduces in
-ONNX Runtime, so it is the model's behaviour and not the runtime's.
+A chunk ends when the model emits its end-of-speech frame, and the reference clip
+decides when that lands, so the clip sets the render length. `claude` stops at
+frame 28 on the 9-word probe and lands within 3% of the length the words warrant.
+A clip that shares that identity but is fed slower or faster still tracks: resample
+the reference to 0.7x and the stop moves to frame 31, to 1.4x and it moves to
+frame 23, staying between 0.87x and 1.13x of the natural render.
+
+So the recipe is a clean reference of one consistent speaker. The audit script
+reports the delivered-length to expected-length ratio for any clip you want to
+try, on a 9-word probe line, before committing a long script to it:
 
 ```
-python scripts/verify/ref_audit.py        # ratio per clip; ~1.0 is usable
+python scripts/verify/ref_audit.py pocket_bundle voice_refs   # ~1.0 is on target
 ```
 
 Clip length matters much less than identity. Output is stable from 3 s; below

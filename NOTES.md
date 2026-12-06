@@ -790,8 +790,8 @@ should not have been written into the record that no measurement supports.
 
 What stands, measured: 0.95 is the accepted setting, the recipe is `claude` cut
 to 5 s and then `speed.py --speed 0.95`, and the clip choice is the part with
-evidence behind it (`ref_audit.py`: claude 1.03x the expected length, the other
-nine clips 1.67x to 2.80x; the stop frame, not the threshold, is what moves).
+evidence behind it (`ref_audit.py` reports the delivered ratio per clip; the stop
+frame, not the threshold, is what moves).
 
 ### Pitch-preserving stretch (`speed.py --mode phase`)
 

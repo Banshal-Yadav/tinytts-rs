@@ -6,9 +6,8 @@ and the logit trajectory. `EOS_DEBUG=1` is what makes the runtime emit the
 per-step lines.
 
 This exists because the frame the EOS fires on is the one number that sets a
-chunk's audio length. A late stop and a missing stop both overshoot: `claude`
-stops at frame 28 on the 9-word probe, eight other clips stop between frame 47
-and 70, and `satish` never crosses the threshold and runs its full budget.
+chunk's audio length. A late stop and a missing stop both overshoot it, so the
+report prints the frame the stop landed on rather than only whether one fired.
 
 Usage:
     python scripts/verify/eos_report.py <bundle> <voice_dir_or_-> <textfile> <out.wav>

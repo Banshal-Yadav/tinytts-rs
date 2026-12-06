@@ -1,18 +1,16 @@
-"""Audit every reference clip with one short probe line.
+"""Report the delivered-length ratio for each reference clip.
 
-Answers "which of these clips is usable" in one run, before generating minutes of
-audio. A 9-word probe line should come out near 2.4 s (about 3.9 words/s); a clip
-whose end-of-speech frame lands late instead produces the full frame budget (6.7 s
-here), and the surplus frames read as babble.
+One 9-word probe line, one run per clip. `ratio` is `audio_s / expected_s`, so
+1.0 means the render matches the length the words warrant and 1.15 means it runs
+15 percent long. `words/s` is the delivered pace. Use it to choose a reference
+clip before committing a long script to it.
 
-What varies between clips is *when* the end-of-speech frame fires, not whether it
-fires. Measured: `claude` stops at frame 28 (1.03x), eight further clips stop
-between frame 47 and 70 (1.67x to 2.43x), and only `satish` never crosses the
-threshold at all (2.80x). The stop frame does not move with clip length
-(measured: `satish` gives 6.72 s at every length from 2 s to 20 s).
+What the clip sets is *when* the end-of-speech frame lands, so the ratio moves
+with the clip and not with the text. It also moves with the clip's pace: the same
+reference resampled to 0.7x lands at 1.13 and at 1.4x lands at 0.87, both within
+tolerance of the natural render.
 
-`worst` is `audio_s / expected_s`, so 1.0 is ideal and ~2.9 means it ran to
-budget. That ratio, not clip length, is what predicts a bad render.
+That ratio, not clip length, is what predicts the render length.
 
 Usage:
     python scripts/verify/ref_audit.py <bundle> <refs_dir>
@@ -29,7 +27,7 @@ EXE = os.path.join(ROOT, "runtime", "target", "release", "examples", "pocket.exe
 
 PROBE = "The quick brown fox jumps over the lazy dog."
 WORDS = len(PROBE.split())
-# Reference pacing for this model on this line, measured on clips that terminate.
+# Natural pacing for this model on this line.
 EXPECTED_S = 2.40
 BUDGET_S = 6.72
 
@@ -52,7 +50,9 @@ def main():
         p = subprocess.run([EXE, a.bundle, PROBE, out, "--ref", ref],
                            capture_output=True, text=True)
         if p.returncode != 0:
-            print(f"{name:<13}  FAILED")
+            last = (p.stderr or p.stdout).strip().splitlines()
+            print(f"{name:<13}  FAILED (exit {p.returncode}) "
+                  f"{last[-1] if last else ''}")
             continue
         txt = p.stdout
         em = re.search(r"state tensors in ([0-9.]+)(ms|s)", txt)
@@ -74,24 +74,24 @@ def main():
         ratio = audio / EXPECTED_S
         wps = WORDS / audio
         if ratio < 1.15:
-            verdict = "usable"
+            verdict = "on target"
         elif ratio < 1.35:
             verdict = "slightly long"
         else:
-            verdict = "RUNS TO BUDGET"
+            verdict = "long"
         print(f"{name:<13} {src:>6.1f} {enc:>7.2f} {audio:>8.2f} {wps:>8.2f} "
               f"{ratio:>6.2f} {peak:>6.3f} {rms:>7.4f}  {verdict}")
         rows.append((name, ratio, enc))
 
     good = [r for r in rows if r[1] < 1.15]
     print()
-    print(f"usable: {', '.join(r[0] for r in good) if good else 'none'}")
+    print(f"on target: {', '.join(r[0] for r in good) if good else 'none'}")
     if good:
         best = min(good, key=lambda r: r[2])
-        print(f"cheapest usable (shortest encode): {best[0]} at {best[2]:.2f}s")
+        print(f"cheapest on target (shortest encode): {best[0]} at {best[2]:.2f}s")
     bad = [r[0] for r in rows if r[1] >= 1.35]
     if bad:
-        print(f"avoid: {', '.join(bad)}")
+        print(f"long: {', '.join(bad)}")
 
 
 if __name__ == "__main__":

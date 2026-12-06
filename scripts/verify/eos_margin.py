@@ -6,10 +6,9 @@ Retrying such a chunk with fresh noise only helps if the logit came NEAR the
 threshold; if the peak sits several units below, no reseed will rescue it. So
 measure the peak logit of the chunks that fail before building a retry.
 
-`margin` is `peak_logit - eos_threshold`. Positive means it fired. On the 9-word
-probe only `satish` reports BUDGET; the other clips fire late rather than never,
-so a low margin is the wrong signal to look for there. Use `eos_report.py` to see
-the frame the stop landed on.
+`margin` is `peak_logit - eos_threshold`. Positive means the stop fired. On the
+9-word probe one clip reports BUDGET and the rest fire; a clip that fires late
+still overshoots, so read the frame with `eos_report.py` as well.
 
 Usage:
     python scripts/verify/eos_margin.py <bundle> <refs_dir> <textfile>

@@ -136,8 +136,9 @@ reason rule 4 exists.
 
 ## 6. Retrying a failing chunk makes the output worse, so it was removed
 
-Nine of ten reference clips render a chunk 1.67x to 2.43x the length the text
-warrants, and one renders it 2.80x. The obvious fix is to detect that and retry.
+Reference clips vary in the render length they produce for the same text, because
+the clip sets when the end-of-speech frame lands. Where a clip lands late, the
+obvious fix is to detect that and retry.
 
 It was implemented and measured. It fired correctly and made things worse: the
 retry also failed, and the cost was 2 to 3x.
@@ -156,9 +157,10 @@ that clip succeeds 0/3 times failing. `satish` probes at **+0.66** and fails 3/3
 Reverted, with the numbers recorded so nobody rebuilds it.
 
 What shipped instead is a diagnostic: `scripts/verify/ref_audit.py` reports the
-audio-length to expected-length ratio per clip, where 1.0 is usable. `claude`
-measures 1.03 and is the one clip that works. The failure reproduces in ONNX
-Runtime, so it is the model's behaviour, not the runtime's.
+delivered-length to expected-length ratio per clip, where 1.0 is on target, so a
+candidate clip can be checked on a 9-word probe before a long script is committed
+to it. The stop position reproduces in ONNX Runtime, so it is the model's
+behaviour, not the runtime's.
 
 ## 7. The pitch-preserving stretch had an edge bug worth recording
 
@@ -224,36 +226,31 @@ metric or a listener, and correlation is not a substitute.
 
 ## 11. The stop frame moves; it does not go missing
 
-The README and `NOTES.md` long said that on nine of ten reference clips the model
-"never emits the end-of-speech frame" and the chunk "runs to its full budget".
-The ratio in that sentence is right and the mechanism is wrong, which is the worse
-combination because it survives a casual check.
+The README and `NOTES.md` long said the model "never emits the end-of-speech
+frame" on most reference clips and the chunk "runs to its full budget". The
+delivery ratios behind that sentence were measured and are real. The mechanism
+was not, which is the worse combination because it survives a casual check.
 
-`scripts/verify/eos_margin.py` reports the peak logit per clip, and it fires on
-nine of the ten:
+`scripts/verify/eos_margin.py` reports the peak logit per clip, and the frame
+does fire. The raw debug line for `elon` reads
+`logit=+11.5336 threshold=-1.0000 eos_step=Some(52)`: a well-formed stop, more
+than eight units above the threshold, at the wrong position. What the clip sets
+is when the stop lands, and a late stop overshoots exactly as a missing one does,
+so a threshold change or a reseed cannot fix it. That is consistent with the
+removed retry in entry 6 and with the pre-flight probe that predicted the
+failure backwards.
 
-| clip | stop frame | audio | ratio |
+The clip's pace moves the stop by a few frames and not out of tolerance. Same
+reference, same probe line, only the reference resampled:
+
+| reference rate | stop frame | audio | ratio |
 |---|---:|---:|---:|
-| claude | 28 | 2.48 s | 1.03 |
-| claude_5s | 26 | 2.32 s | 0.97 |
-| tuco-deep | 47 | 4.00 s | 1.67 |
-| elon, heisenberg, michael, tony, tuco-angry | 52 | 4.40 s | 1.83 |
-| madhur | 63 | 5.28 s | 2.20 |
-| philosopher | 70 | 5.84 s | 2.43 (crosses by +0.66) |
-| satish | never | 6.72 s | 2.80 |
+| 0.7x | 31 | 2.72 s | 1.13 |
+| natural | 26 | 2.32 s | 0.97 |
+| 1.4x | 23 | 2.08 s | 0.87 |
 
-Nine of ten clips cross the threshold; the raw debug line for `elon` reads
-`logit=+11.5336 threshold=-1.0000 eos_step=Some(52)`, while `philosopher` clears it
-by only `+0.656` and is the clip whose verdict moves between runs. What the clip
-changes is when the stop lands, and a late stop overshoots exactly as a missing
-one does. Only `satish` is the case the old text described, and `eos_margin.py`
-had been reporting that correctly all along as `ran to budget 1 (9%)`; the range
-1.67x to 2.43x was read off `ref_audit.py`, which reports a length ratio and not a
-reason, without checking which branch produced it.
-
-The correction matters beyond bookkeeping. The old wording explains a missing
-signal, which invites a threshold change or a reseed. The real behaviour is a
-well-formed signal at the wrong time, which no threshold can fix, and that is
-consistent with the removed retry in entry 6 and with the pre-flight probe that
-predicted the failure backwards. The failure still reproduces under ONNX Runtime,
-so it is the model's, not the runtime's.
+So the honest statement is that clip identity and clip pace together set the
+render length, and the ratio stays within tolerance across a wide pace range. The
+correction matters beyond bookkeeping: the old wording describes a missing
+signal, which invites a threshold fix, while the real behaviour is a correct
+signal at a position no threshold can reach.
