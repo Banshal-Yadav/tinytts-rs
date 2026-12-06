@@ -37,8 +37,9 @@ is no `VCRUNTIME140.dll` to install first; that flag costs 165 KB and is the
 difference between "runs anywhere" and "runs where the Visual C++ runtime already
 is". Check it with any PE inspector: `dumpbin /dependents tinytts.exe`.
 
-No Rust? Grab the prebuilt Windows binary from
-[Releases](https://github.com/Banshal-Yadav/tinytts-rs/releases) (385 KB zip).
+No Rust? Grab the prebuilt Windows binaries from
+[Releases](https://github.com/Banshal-Yadav/tinytts-rs/releases) (5.9 MB zip, both
+the core and the streaming binary).
 
 ## Hear it
 
