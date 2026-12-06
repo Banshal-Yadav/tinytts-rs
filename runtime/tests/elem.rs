@@ -82,5 +82,111 @@ fn binary_fast_paths_match_general() {
         // general (falls through)
         check(&[1, 64, 82200], &[1, 1, 82200], op);
         check(&[2, 3, 4], &[1, 4], op);
+        // trailing tile: b is exactly a's last dims
+        check(&[1, 8, 40, 50], &[40, 50], op);
+        check(&[40, 50], &[1, 8, 40, 50], op);
+        check(&[2, 3, 4], &[4], op);
+        check(&[2, 1, 4], &[1, 4], op);
+        check(&[1, 8, 40, 50], &[1, 40, 50], op);
     }
+}
+
+/// `where_` fast paths against the general strided path.
+///
+/// The general path is forced by making the condition an I64 tensor: the fast
+/// path only accepts Bool/U8, and both produce identical f32 output.
+#[test]
+fn where_fast_paths_match_general() {
+    let mut s = 0x1234_5678u32;
+    let mask = |dims: &[usize], s: &mut u32| -> T {
+        let n: usize = dims.iter().product();
+        let v: Vec<u8> = (0..n).map(|_| (rng(s) > 0.0) as u8).collect();
+        T {
+            dt: Dt::Bool,
+            dims: dims.to_vec(),
+            d: v.into(),
+        }
+    };
+    let as_i64 = |c: &T| T {
+        dt: Dt::I64,
+        dims: c.dims.clone(),
+        d: c
+            .bools()
+            .iter()
+            .flat_map(|v| (*v as i64).to_le_bytes())
+            .collect::<Vec<u8>>()
+            .into(),
+    };
+    let cases: [(&[usize], &[usize], &[usize]); 4] = [
+        // the encoder's shape: cond [1,H,L], scalar branch, full branch
+        (&[1, 2, 40, 50], &[1], &[1, 2, 40, 50]),
+        // mirrored: full branch where the scalar would be
+        (&[1, 2, 40, 50], &[1, 2, 40, 50], &[1]),
+        // both branches full
+        (&[1, 2, 40, 50], &[1, 2, 40, 50], &[1, 2, 40, 50]),
+        // falls through to the general path
+        (&[1, 40, 50], &[1, 1, 50], &[40, 50]),
+    ];
+    for (cd, ad, bd) in cases {
+        let c = mask(cd, &mut s);
+        let a = mk(ad, &mut s);
+        let b = mk(bd, &mut s);
+        let fast = elem::where_(&c, &a, &b);
+        let want = elem::where_(&as_i64(&c), &a, &b);
+        assert_eq!(fast.dims, want.dims, "shape {cd:?} {ad:?} {bd:?}");
+        let (fv, wv) = (fast.f(), want.f());
+        let mut bad = 0usize;
+        for i in 0..fv.len() {
+            if fv[i] != wv[i] {
+                bad += 1;
+            }
+        }
+        println!("where {cd:?} {ad:?} {bd:?} n={} bad={bad}", fv.len());
+        assert_eq!(bad, 0, "where mismatch {cd:?} {ad:?} {bd:?}");
+    }
+}
+
+/// `logical`'s same-shape Path against the general path (I64 operands).
+#[test]
+fn logical_fast_path_matches_general() {
+    let mut s = 0xdead_beefu32;
+    for op in [0u8, 1] {
+        let n = 8000;
+        let mk_bool = |s: &mut u32| -> T {
+            let v: Vec<u8> = (0..n).map(|_| (rng(s) > 0.0) as u8).collect();
+            T {
+                dt: Dt::Bool,
+                dims: vec![1, 2, 40, 100],
+                d: v.into(),
+            }
+        };
+        let a = mk_bool(&mut s);
+        let b = mk_bool(&mut s);
+        let fast = elem::logical(&a, &b, op);
+        let widen = |t: &T| T {
+            dt: Dt::I64,
+            dims: t.dims.clone(),
+            d: t.bools()
+                .iter()
+                .flat_map(|v| (*v as i64).to_le_bytes())
+                .collect::<Vec<u8>>()
+                .into(),
+        };
+        let want = elem::logical(&widen(&a), &widen(&b), op);
+        assert_eq!(fast.dims, want.dims, "op={op}");
+        assert_eq!(fast.bools(), want.bools(), "op={op}");
+        let ones = fast.bools().iter().filter(|v| **v != 0).count();
+        println!("logical op={op} n={n} set={ones}");
+        assert!(ones > 0 && ones < n, "op={op} degenerate mask");
+    }
+}
+
+/// `IsNaN` must mark only the NaN lanes, and must not depend on the buffer
+/// being written through a per-element `dm()` call.
+#[test]
+fn isnan_marks_nan_only() {
+    let v = vec![1.0f32, f32::NAN, -0.0, f32::INFINITY, f32::NEG_INFINITY, 0.0];
+    let x = T::from_f32(vec![1, 6], v);
+    let r = elem::isnan(&x);
+    assert_eq!(r.bools(), &[0u8, 1, 0, 0, 0, 0]);
 }

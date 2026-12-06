@@ -194,6 +194,27 @@ fn binary_f32_fast(a: &T, b: &T, op: u8) -> Option<T> {
         }
         return Some(out);
     }
+    // trailing tile: `b` is exactly a's last dims, repeated over the leading
+    // axes. The encoder's mask `Add`s are `[1,8,2000,2000] + [2000,2000]`; the
+    // general path resolves that with a division per dimension per element.
+    if a.dims.len() > b.dims.len() && a.dims[a.dims.len() - b.dims.len()..] == *b.dims {
+        let bl = b.len();
+        let mut out = T::new(Dt::F32, a.dims.clone());
+        let ov = out.fm();
+        for (oc, ac) in ov.chunks_exact_mut(bl).zip(av.chunks_exact(bl)) {
+            apply_f32(oc, ac, bv, op);
+        }
+        return Some(out);
+    }
+    if b.dims.len() > a.dims.len() && b.dims[b.dims.len() - a.dims.len()..] == *a.dims {
+        let al = a.len();
+        let mut out = T::new(Dt::F32, b.dims.clone());
+        let ov = out.fm();
+        for (oc, bc) in ov.chunks_exact_mut(al).zip(bv.chunks_exact(al)) {
+            apply_f32(oc, av, bc, op);
+        }
+        return Some(out);
+    }
     None
 }
 
@@ -742,10 +763,65 @@ pub fn where_(c: &T, a: &T, b: &T) -> T {
         }
         o
     };
-    let cvals = c.ints();
     let dt = if a.dt == b.dt { a.dt } else { Dt::F32 };
+    let n: usize = od.iter().product();
+    // Fast paths for the shapes that dominate the profile. The encoder's two
+    // attention masks are cond [1,8,2000,2000] against a *scalar* branch and a
+    // full [1,8,2000,2000] branch; the general path below recomputes a broadcast
+    // offset with two integer divisions per dimension per operand, which is
+    // ~18 ns/element on 32M elements. These three cases index flat and need no
+    // division at all.
+    if dt == Dt::F32
+        && a.dt == Dt::F32
+        && b.dt == Dt::F32
+        && n > 0
+        && matches!(c.dt, Dt::Bool | Dt::U8)
+    {
+        let cv = c.bools();
+        // `t.len() == n` implies t's padded dims are exactly `od`: every axis
+        // is either 1 or od[k], so the product can only reach n by matching.
+        let (exact_a, exact_b) = (a.len() == n, b.len() == n);
+        if cv.len() == n {
+            let (av, bv) = (a.f(), b.f());
+            let mut out = T::new(Dt::F32, od.clone());
+            let ov = out.fm();
+            if a.len() == 1 && exact_b {
+                let s = av[0];
+                for i in 0..n {
+                    ov[i] = if cv[i] != 0 { s } else { bv[i] };
+                }
+                return out;
+            }
+            if b.len() == 1 && exact_a {
+                let s = bv[0];
+                for i in 0..n {
+                    ov[i] = if cv[i] != 0 { av[i] } else { s };
+                }
+                return out;
+            }
+            if exact_a && exact_b {
+                for i in 0..n {
+                    ov[i] = if cv[i] != 0 { av[i] } else { bv[i] };
+                }
+                return out;
+            }
+        }
+    }
+    // A bool condition is one byte per element; `ints()` would expand 32M mask
+    // elements to 256 MB of i64. Keep the byte view and widen on read.
+    let cb: Option<&[u8]> = if matches!(c.dt, Dt::Bool | Dt::U8) {
+        Some(c.bools())
+    } else {
+        None
+    };
+    let cn: Vec<i64> = if cb.is_none() { c.ints() } else { Vec::new() };
+    let cget = |i: usize| -> bool {
+        match cb {
+            Some(v) => v[i] != 0,
+            None => cn[i] != 0,
+        }
+    };
     let mut out = T::new(dt, od);
-    let n = out.len();
     let (araw, braw) = (a.d.as_slice(), b.d.as_slice());
     let (av, bv) = (a.f(), b.f());
     let (adt, bdt) = (a.dt, b.dt);
@@ -753,7 +829,7 @@ pub fn where_(c: &T, a: &T, b: &T) -> T {
         Dt::I64 => {
             let o = unsafe { std::slice::from_raw_parts_mut(out.dm().as_mut_ptr() as *mut i64, n) };
             for i in 0..n {
-                o[i] = if cvals[off(i, &cd, &cs)] != 0 {
+                o[i] = if cget(off(i, &cd, &cs)) {
                     val(adt, araw, av, off(i, &ad, &as_)) as i64
                 } else {
                     val(bdt, braw, bv, off(i, &bd, &bs)) as i64
@@ -763,7 +839,7 @@ pub fn where_(c: &T, a: &T, b: &T) -> T {
         Dt::I32 => {
             let o = unsafe { std::slice::from_raw_parts_mut(out.dm().as_mut_ptr() as *mut i32, n) };
             for i in 0..n {
-                o[i] = if cvals[off(i, &cd, &cs)] != 0 {
+                o[i] = if cget(off(i, &cd, &cs)) {
                     val(adt, araw, av, off(i, &ad, &as_)) as i32
                 } else {
                     val(bdt, braw, bv, off(i, &bd, &bs)) as i32
@@ -773,7 +849,7 @@ pub fn where_(c: &T, a: &T, b: &T) -> T {
         _ => {
             let o = out.fm();
             for i in 0..n {
-                o[i] = if cvals[off(i, &cd, &cs)] != 0 {
+                o[i] = if cget(off(i, &cd, &cs)) {
                     val(adt, araw, av, off(i, &ad, &as_))
                 } else {
                     val(bdt, braw, bv, off(i, &bd, &bs))
@@ -866,19 +942,39 @@ pub fn dynamic_quantize_linear(x: &T) -> (T, T, T) {
 pub fn isnan(x: &T) -> T {
     let mut out = T::new(Dt::Bool, x.dims.clone());
     let xv = x.f();
+    let ov = out.dm();
     for i in 0..xv.len() {
-        out.dm()[i] = xv[i].is_nan() as u8;
+        ov[i] = xv[i].is_nan() as u8;
     }
     out
 }
 
 pub fn logical(a: &T, b: &T, op: u8) -> T {
+    // The encoder's masks are same-shape bool against bool, which the general
+    // broadcast closure resolves with two integer divisions per dimension per
+    // operand. Flat byte compares here instead.
+    if a.dims == b.dims && matches!(a.dt, Dt::Bool | Dt::U8) && matches!(b.dt, Dt::Bool | Dt::U8) {
+        let mut out = T::new(Dt::Bool, a.dims.clone());
+        let n = a.len();
+        let av = a.bools();
+        let bv = b.bools();
+        let ov = out.dm();
+        for i in 0..n {
+            ov[i] = match op {
+                0 => ((av[i] != 0) && (bv[i] != 0)) as u8,
+                _ => ((av[i] != 0) || (bv[i] != 0)) as u8,
+            };
+        }
+        return out;
+    }
     let (od, av, bv) = broadcast(a, b);
     let mut out = T::new(Dt::Bool, od);
-    for i in 0..out.d.len() {
+    let n = out.d.len();
+    let ov = out.dm();
+    for i in 0..n {
         let x = av(i) != 0.0;
         let y = bv(i) != 0.0;
-        out.dm()[i] = match op {
+        ov[i] = match op {
             0 => (x && y) as u8,
             1 => (x || y) as u8,
             _ => panic!(),
