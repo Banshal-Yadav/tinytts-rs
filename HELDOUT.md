@@ -5,8 +5,14 @@ files afterwards.** All gate numbers are measured only on this set.
 
 | File | SHA-256 | Size |
 |---|---|---|
-| `heldout.json` | `08dba05157e08ca2ac000b4cc3994d716d39f1d2293e9def8ef0a76f0b394f59` | 25,884 bytes |
-| `heldout_ref.json` | `0c91fdddd239efab3947881f8c29400740608fe9e98d7faeec772229da226c3a` | 178,057 bytes |
+| `heldout.json` | `34a718d023be1e6e2e3c812085208cc35b3a52b27f3542b9697430c5bb0209e1` | 24,863 bytes |
+| `heldout_ref.json` | `6a62321990fc00ec3e2a3a61964a02e6b83bd7871d6cfa5990464771000784fc` | 161,048 bytes |
+
+The hashes above are of the bytes **as checked out**, i.e. LF line endings.
+`.gitattributes` sets `* text=auto eol=lf`, so a Windows checkout with CRLF will
+not match them. The originally frozen CRLF copies were 25,884 and 178,057 bytes
+(1,021 and 17,009 newlines more respectively); the content is unchanged, only
+the line endings were normalized. Hash the LF form, not a local CRLF copy.
 
 ## Contents
 

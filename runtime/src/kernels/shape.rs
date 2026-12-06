@@ -756,12 +756,9 @@ pub fn split(x: &T, axis: i64, sizes: Option<&[i64]>, n_out: usize) -> Vec<T> {
                 .collect();
             let known: usize = v.iter().sum();
             let neg = v.iter().filter(|&&e| e == 0).count();
-            if neg > 0 {
-                let rest = total.saturating_sub(known);
-                for e in v.iter_mut() {
-                    if *e == 0 {
-                        *e = rest / neg;
-                    }
+            if let Some(each) = total.saturating_sub(known).checked_div(neg) {
+                for e in v.iter_mut().filter(|e| **e == 0) {
+                    *e = each;
                 }
             }
             v
@@ -864,11 +861,24 @@ pub fn matmul_integer(a: &T, b: &T, azp: Option<&T>, bzp: Option<&T>) -> T {
     od.push(m);
     od.push(n);
     let mut out = T::new(Dt::I32, od);
-    let av = a.ints();
-    let bv = b.ints();
     let abatch: usize = a.dims[..ar - 2].iter().product::<usize>().max(1);
     let bbatch: usize = b.dims[..br - 2].iter().product::<usize>().max(1);
     let batch = abatch.max(bbatch);
+    let scalar = |t: Option<&T>| -> i64 {
+        t.map(|t| t.ints().first().copied().unwrap_or(0)).unwrap_or(0)
+    };
+    // Fast path: uint8 activations against int8 weights, no batch dims. Every
+    // MatMulInteger in the bundle has this shape, and it is 96% of the encoder's
+    // runtime. The generic loop below stays as the oracle (tests/mmint.rs).
+    if a.dt == Dt::U8 && b.dt == Dt::I8 && abatch == 1 && bbatch == 1 {
+        let r = crate::kernels::mmint::mmint_u8(m, n, k, a.u8s(), b.i8s(), scalar(azp), scalar(bzp));
+        out.dm().copy_from_slice(unsafe {
+            std::slice::from_raw_parts(r.as_ptr() as *const u8, r.len() * 4)
+        });
+        return out;
+    }
+    let av = a.ints();
+    let bv = b.ints();
     let az = azp.map(|t| t.ints());
     let bz = bzp.map(|t| t.ints());
     let o = unsafe { std::slice::from_raw_parts_mut(out.dm().as_mut_ptr() as *mut i32, m * n) };

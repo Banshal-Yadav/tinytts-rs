@@ -147,9 +147,26 @@ pub fn layer_norm(x: &T, scale: &T, bias: &T, axis: i64, eps: f32) -> T {
     let bv = bias.f();
     for o in 0..outer {
         let row = &xv[o * inner..(o + 1) * inner];
-        let mean = row.iter().sum::<f32>() / inner as f32;
-        let var = row.iter().map(|v| (v - mean) * (v - mean)).sum::<f32>() / inner as f32;
-        let inv = 1.0 / (var + eps).sqrt();
+        // Accumulate the two reductions in f64. Over 1280 channels a plain f32
+        // sum loses ~1e-4 relative to ORT, and the encoder's 2 transformer layers
+        // then amplify that to the 35 dB end-to-end residual: the first node to
+        // leave 1e-7 in the per-node gate is this one, not any conv or matmul.
+        // f64 costs nothing measurable here (two passes over one row) and puts the
+        // reduction below f32 resolution, which is what ORT effectively does.
+        let mut sum = 0f64;
+        for &v in row {
+            sum += v as f64;
+        }
+        let mean = sum / inner as f64;
+        let mut acc = 0f64;
+        for &v in row {
+            let d = v as f64 - mean;
+            acc += d * d;
+        }
+        let var = acc / inner as f64;
+        let inv = 1.0 / (var + eps as f64).sqrt();
+        let mean = mean as f32;
+        let inv = inv as f32;
         for i in 0..inner {
             ov[o * inner + i] = (row[i] - mean) * inv * sv[i] + bv[i];
         }

@@ -5,6 +5,12 @@ runtime/target/
 *.onnx
 !runtime/**/*.onnx
 
+# The Pocket-TTS bundle (third-party download, see MODEL.md). Never commit it:
+# the license is not recorded here, so redistributing the weights or their
+# derivative tensors is not established. Re-download with:
+#   ken107/pocket-tts-onnx tag english_2m_refl_2026-10 -> pocket_bundle/
+pocket_bundle/
+
 # Golden tensors for the differential test (~3.4 GB for three lengths).
 # Regenerate with:
 #   python scripts/verify/dump_golden.py paradee_int8.onnx golden
@@ -13,6 +19,12 @@ golden/
 golden_short/
 golden_long/
 *.npy
+
+# ...except the voice-cloning regression net, which is small and is what keeps
+# the Milestone-C work checkable after a clone: encoder fixtures (0.97 MB) and
+# the primed voice state (4.82 MB).
+!pocket_golden/encoder/*.npy
+!voice_real/*.npy
 
 # Scratch / debug dumps
 probe*.onnx

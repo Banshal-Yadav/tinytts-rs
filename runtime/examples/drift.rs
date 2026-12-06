@@ -30,8 +30,10 @@ fn npy_to_t(n: &tinytts::pocket::Npy, dt: tinytts::onnx::Dt) -> T {
         D::I64 => T::from_i64(
             n.shape.clone(),
             n.data
-                .chunks_exact(8)
-                .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|c| i64::from_le_bytes(*c))
                 .collect(),
         ),
         _ => {
@@ -109,7 +111,7 @@ fn main() {
     );
 
     // --- Phase 1: one Bundle + one Exec, reused. This is the reported symptom.
-    let mut b = Bundle::load(&dir);
+    let b = Bundle::load(&dir);
     // Same voice state the gate runner uses: the ORT dump, so priming is fixed.
     let voice: Vec<(String, T)> = b
         .meta
@@ -198,6 +200,7 @@ fn main() {
         );
         let wall = t.elapsed().as_secs_f64();
         let post = rss_kb();
+        walls2.push(wall);
         let (sf, sm) = b.state_bytes();
         println!(
             "{:<5} {:>9.3} {:>10.1} {:>10.1} {:>12}",

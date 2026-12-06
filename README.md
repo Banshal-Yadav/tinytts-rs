@@ -5,10 +5,10 @@
 A from-scratch ONNX inference runtime in Rust, specialized for one model: a
 7.88M-parameter int8 text-to-speech network.
 
-**Zero dependencies.** No `ort`, no `tract`, no ONNX Runtime, no Python at run
+**Zero dependencies for core inference.** No `ort`, no `tract`, no ONNX Runtime, no Python at run
 time. The protobuf reader, graph loader, tensor type and all 56 op kernels are
-implemented in this repository. `runtime/Cargo.toml` has an empty
-`[dependencies]` section.
+implemented in this repository. The `tinytts` binary links no crates at all; the
+`tinytts-live` binary adds `cpal` + `winapi` for audio output.
 
 ## What it is and is not
 
@@ -23,7 +23,7 @@ runs in 46 MB instead of 226, and needs nothing but a Rust compiler.
 
 | file | size | what |
 |---|---:|---|
-| `tinytts` binary | **542 KB** | the runtime, statically linked, zero dependencies |
+| `tinytts` binary | **587 KB** | the runtime, statically linked, no dependencies |
 | `paradee_int8.onnx` | **8.1 MB** | the model, downloaded from Hugging Face |
 
 **8.6 MB total** - smaller than one MP3. No Python, no ONNX Runtime, no DLLs,
@@ -80,11 +80,11 @@ This repository includes a **G2P CLI** that converts English text directly to to
 ```bash
 # English → token IDs (for TinyTTS)
 g2p/target/release/g2p.exe --ids "Hello there."
-# → 0 50 83 16 46 51 16 4 0
+# → 0 50 83 54 156 31 16 81 156 86 123 4 0
 
 # English → phonemes (for reference)
 g2p/target/release/g2p.exe "Hello there."
-# → həloʊ ðɛɹ
+# → həlˈO ðˈɛɹ.
 ```
 
 The `tinytts_g2p` crate exposes a public API:
@@ -143,7 +143,40 @@ Type sentences, press Enter, hear audio immediately. Ctrl+C to quit.
 
 See [`LIVE.md`](LIVE.md) for full documentation, options, and architecture.
 
-The core `tinytts` binary remains **542 KB, zero dependencies**. `tinytts-live` is a separate binary that adds `cpal` + `winapi` + `tinytts-g2p` for the streaming CLI use case.
+The core `tinytts` binary remains **587 KB** with no dependencies. `tinytts-live` is a separate binary that adds `cpal` + `winapi` + `tinytts-g2p` for the streaming CLI use case.
+
+## Voice cloning (separate model)
+
+There is a **second, unrelated model** in this crate: the
+[Pocket-TTS](https://github.com/kyutai-labs/pocket-tts) ONNX export (2M params,
+`ken107/pocket-tts-onnx`). It does voice cloning from a reference clip, which
+Paradee cannot do: Paradee's single voice is baked into its weights.
+
+It is optional and self-contained. Nothing in the Paradee inference path
+references it, and the `tinytts` binary above contains no Pocket code.
+
+```bash
+cd runtime
+cargo build --release --example pocket
+
+# clone from a reference clip, synthesize, write a WAV
+.\target\release\examples\pocket.exe ..\pocket_bundle "Hello there." out.wav ^
+    --ref ..\pocket_bundle\voice\ref.wav
+```
+
+Measured on the same laptop, single thread:
+
+| | value |
+|---|---|
+| reference clip (10 s) → primed voice state | 7.3 s |
+| synthesis, 9.92 s of audio | 3.55 s (2.8x realtime) |
+| full path, clip → WAV | 15.3 s |
+| envelope correlation vs ONNX Runtime | 0.9182 |
+
+The bundle (5 ONNX graphs + tokenizer, ~25 MB) is a third-party download and is
+**not** redistributed here; see [`MODEL.md`](MODEL.md) for source, license
+(CC BY 4.0) and attribution. Without it, the cloning tests skip with a message
+and the Paradee runtime is unaffected.
 
 ## Measured performance
 
@@ -233,6 +266,15 @@ See `MODEL.md` for the source, license and attribution.
 
 ## Build and run
 
+`tinytts-g2p` embeds its pronunciation lexicon as a build artifact, so on a fresh
+clone generate it once before the first build:
+
+```bash
+python g2p/gen_lexicon.py g2p/src/lexicon.bin   # 15 MB, needs misaki + g2p/cmudict.dict
+```
+
+Then:
+
 ```bash
 cd runtime
 cargo build --release
@@ -308,7 +350,7 @@ Plus four fused ops the graph rewriter creates: `Dequant`, `ElemChain`,
 
 - Loads in **12 ms**, not 610 ms (50x faster than ONNX Runtime)
 - **46 MB** peak memory, not 226 MB
-- **542 KB** static binary, zero dependencies, no DLLs
+- **587 KB** static binary, no dependencies, no DLLs
 - **8.6 MB** total: binary + model, smaller than one MP3
 - **9-14x realtime** on a single laptop core, faster than you can listen
 - **about 20x faster** and **9x smaller** than the naive first version
@@ -331,6 +373,21 @@ python scripts/verify/gate.py                                          # all thr
 cd runtime
 cargo test --release
 ```
+
+17 suites, 38 tests. Voice cloning adds its own gates, including the one that
+pins the frame loop:
+
+```
+cargo test --release --test chunker      # text splitter vs the reference port
+cargo test --release --test frame_loop   # EOS rule, frame budget, fade-in
+cargo test --release --test enc_gate     # encoder + priming vs ORT (37.68 dB)
+cargo test --release --test enc_nodes    # 373 encoder nodes, per-node
+cargo test --release --test pocket_diff  # 5-graph per-node differential
+cargo test --release --test mmint        # AVX2 int8 matmul vs scalar oracle
+```
+
+Those skip with an explanatory message when `pocket_bundle/` is absent, so a
+bare clone stays green.
 
 ## Credits
 

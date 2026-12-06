@@ -149,14 +149,14 @@ fn resample(src: &[f32], from: u32, to: u32) -> Vec<f32> {
     let ratio = from as f32 / to as f32;
     let out_len = (src.len() as f32 / ratio).ceil() as usize;
     let mut out = vec![0.0f32; out_len];
-    for i in 0..out_len {
+    for (i, o) in out.iter_mut().enumerate() {
         let src_pos = i as f32 * ratio;
         let idx = src_pos as usize;
         let frac = src_pos - idx as f32;
         if idx + 1 < src.len() {
-            out[i] = src[idx] * (1.0 - frac) + src[idx + 1] * frac;
+            *o = src[idx] * (1.0 - frac) + src[idx + 1] * frac;
         } else if idx < src.len() {
-            out[i] = src[idx];
+            *o = src[idx];
         }
     }
     out

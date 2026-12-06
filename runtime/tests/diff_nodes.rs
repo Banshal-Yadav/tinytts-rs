@@ -15,10 +15,9 @@
 // chunks_exact(N) is the idiomatic way to reinterpret a byte buffer as a
 // fixed-width scalar; the suggested alternative is not clearer.
 #![allow(clippy::chunks_exact_to_as_chunks)]
-mod json;
 mod npy;
 
-use json::J;
+use tinytts::json::{self, J};
 use std::collections::HashMap;
 use std::path::Path;
 use tinytts::exec::Exec;

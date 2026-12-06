@@ -1,7 +1,7 @@
 # G2P Held-Out Baselines
 
 All metrics are measured on the frozen 204-sentence held-out set (`heldout.json`,
-sha256: `08dba0519a7153d8c2794eb09fc846e4b9e287413d96fa7ca91fe69b82094f59`,
+sha256: `34a718d023be1e6e2e3c812085208cc35b3a52b27f3542b9697430c5bb0209e1`,
 reference: `heldout_ref.json`).
 
 Fixed Scorer Specification:

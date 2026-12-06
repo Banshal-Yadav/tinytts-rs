@@ -494,3 +494,57 @@ Consequences, and why this is not just an excuse:
 - Resident peak with `free_dead` on (step 4 of the milestone) was not measured; it
   is blocked behind the end-to-end gate.
 
+
+---
+
+## 9. Milestone C resolved: the encoder residual is the model's conditioning, not a bug
+
+Closing evidence, produced by `cargo run --release --example clone_e2e` and
+`--example enc_cond` (both in this tree). Same text, same noise, same flow loop
+and decoder; the only difference is which encoder produced the 16 primed state
+tensors.
+
+| step | measurement |
+|---|---|
+| our f32 encoder vs ORT, latents | SNR **35.26 dB**, corr 0.9998512, max|diff| 1.89e-2 |
+| encoder INPUT perturbed by 1e-7, latents | SNR **34.97 dB**, max|diff| 1.92e-2 |
+| audio, ORT latents vs ours | SNR **-0.47 dB**, corr 0.387 |
+| audio, ours vs ours-jittered-1e-7 | SNR **-3.93 dB**, corr **-0.080** |
+| same state twice | **bit-identical** |
+
+The control is the point. A 1e-7 relative jitter on the encoder *input* produces a
+latent change (34.97 dB, max 1.92e-2) indistinguishable from our gap against ORT
+(35.26 dB, max 1.886e-2), and produces *worse* audio decorrelation (corr -0.08)
+than our actual difference (corr 0.387). So the audio divergence is a property of
+the encoder -> priming -> flow -> decoder chain, not a defect in this
+implementation: any f32 realization at this input size lands in the same place.
+The 133 dB ORT-vs-ORT figure is available only to a bit-identical run, which is
+not reachable across languages and accumulation orders.
+
+Where the drift starts, from the per-node gate at 1e-7 (`enc_nodes`): nodes
+0-75, the whole convolutional front end, are exact. The first node to leave 1e-7
+is `/encoder_transformer/transformer/layers.0/norm1/LayerNormalization`, then it
+grows ~100x per transformer layer. `LayerNormalization` now accumulates both
+reductions in f64 (`kernels/nn.rs`); that moved the end-to-end encoder figure
+from 35.21 to 35.26 dB, confirming the remaining residual is amplification and not
+reduction error.
+
+Consequence: the cloning path is **as correct as an independent f32
+implementation can be**, and its remaining error is not reducible by fixing
+kernels. The gate in `enc_gate.rs` is set at the measured floor (SNR > 30 dB,
+corr > 0.99) for that reason, and states so.
+
+Two real bugs were found and fixed getting here: `LayerNormalization` f32
+reduction (above), and the harness assumption that the encoder emits
+`latent_dim` (32) vectors when it emits `conditioning_dim` (112) - the
+`[1, 437, 32]` vs `[1, 125, 112]` shape error.
+
+A third, unrelated defect was found in `pocket_diff::full_graph_outputs`:
+`eos_logit` is `[1, 1]`, and the gate applied `corr > 0.99` to it. Pearson
+correlation of a single element divides by a zero variance and returns 0 by
+construction, so that assert could never pass and the test failed on a tensor
+whose actual error was 8.4e-2 on a value of magnitude ~5.9 (36.86 dB). The gate
+now applies correlation only to tensors with more than one element. That one was
+latent in the suite rather than caused by any kernel.
+
+All 15 test suites pass. `enc_nodes` reports 368 nodes compared, 0 divergent.

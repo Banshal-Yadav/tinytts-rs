@@ -4,6 +4,7 @@
 //! objects, arrays, strings, numbers, bools, null. Enough to read the bundle
 //! metadata that describes the streaming state layout.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -230,6 +231,24 @@ fn num(b: &[u8], p: &mut usize) -> J {
     }
     let s = std::str::from_utf8(&b[start..*p]).expect("json: bad number");
     J::Num(s.parse().expect("json: bad number"))
+}
+
+/// Convenience: tensor name -> file name, from a golden manifest.
+pub struct TensorMeta {
+    pub file: String,
+}
+
+pub fn tensors(manifest: &J) -> HashMap<String, TensorMeta> {
+    let mut out = HashMap::new();
+    for (name, v) in manifest.get("tensors").expect("manifest: tensors").as_obj() {
+        out.insert(
+            name.clone(),
+            TensorMeta {
+                file: v.get("file").expect("tensor: file").as_str().to_string(),
+            },
+        );
+    }
+    out
 }
 
 /// Serialize. Numbers use `{}` so shapes stay integers, and NaN/Inf become

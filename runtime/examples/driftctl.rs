@@ -20,7 +20,7 @@ fn cpu_secs() -> f64 {
     // GetProcessTimes via the Win32 API, declared directly to avoid a dependency.
     #[repr(C)]
     #[derive(Default)]
-    struct FILETIME {
+    struct Filetime {
         lo: u32,
         hi: u32,
     }
@@ -28,21 +28,21 @@ fn cpu_secs() -> f64 {
         fn GetCurrentProcess() -> isize;
         fn GetProcessTimes(
             h: isize,
-            creation: *mut FILETIME,
-            exit: *mut FILETIME,
-            kernel: *mut FILETIME,
-            user: *mut FILETIME,
+            creation: *mut Filetime,
+            exit: *mut Filetime,
+            kernel: *mut Filetime,
+            user: *mut Filetime,
         ) -> i32;
     }
-    fn to_u64(f: &FILETIME) -> u64 {
+    fn to_u64(f: &Filetime) -> u64 {
         ((f.hi as u64) << 32) | f.lo as u64
     }
     unsafe {
         let h = GetCurrentProcess();
-        let mut c = FILETIME::default();
-        let mut e = FILETIME::default();
-        let mut k = FILETIME::default();
-        let mut u = FILETIME::default();
+        let mut c = Filetime::default();
+        let mut e = Filetime::default();
+        let mut k = Filetime::default();
+        let mut u = Filetime::default();
         if GetProcessTimes(h, &mut c, &mut e, &mut k, &mut u) == 0 {
             return 0.0;
         }

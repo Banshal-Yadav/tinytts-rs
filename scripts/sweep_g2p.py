@@ -13,7 +13,7 @@ import sys
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 REFERENCE = os.path.join(REPO, "g2p", "reference")
-EXE = os.environ.get("G2P_EXE", r"C:\tts-target\release\g2p.exe")
+EXE = os.environ.get("G2P_EXE", os.path.join(REPO, "g2p", "target", "release", "g2p.exe"))
 
 sys.path.insert(0, REFERENCE)
 os.chdir(REFERENCE)

@@ -63,8 +63,10 @@ fn main() {
     let z: Option<Vec<f32>> = z_file.as_ref().map(|p| {
         std::fs::read(p)
             .unwrap_or_else(|e| panic!("read {p}: {e}"))
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
             .collect()
     });
     let dim = b.meta.latent_dim;
@@ -231,9 +233,7 @@ fn main() {
     // Node-timers per synthesis: flow graphs run once per frame, the decoder runs
     // ceil(frames/12) times; node counts are from the graph listing above.
     let node_timers = b.flow_lm_main.g.nodes.len() as f64 * prof.frames as f64
-        + (b.flow_lm_flow.g.nodes.len() + prof.n("flow_lm_main(text)") as usize * 0)
-            as f64
-            * prof.frames as f64
+        + b.flow_lm_flow.g.nodes.len() as f64 * prof.frames as f64
         + b.mimi_decoder.g.nodes.len() as f64 * prof.n("mimi_decoder") as f64;
     let dmean = timer_ns * node_timers / 1e9;
     println!();
@@ -424,8 +424,10 @@ fn npy_f32(n: &tinytts::pocket::Npy, dt: tinytts::onnx::Dt) -> tinytts::tensor::
         D::I64 => {
             let v: Vec<i64> = n
                 .data
-                .chunks_exact(8)
-                .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|c| i64::from_le_bytes(*c))
                 .collect();
             tinytts::tensor::T::from_i64(n.shape.clone(), v)
         }

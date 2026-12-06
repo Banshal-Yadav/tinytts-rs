@@ -24,8 +24,10 @@ fn npy_to_t(n: &tinytts::pocket::Npy, dt: tinytts::onnx::Dt) -> T {
         D::I64 => T::from_i64(
             n.shape.clone(),
             n.data
-                .chunks_exact(8)
-                .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|c| i64::from_le_bytes(*c))
                 .collect(),
         ),
         _ => {

@@ -193,19 +193,37 @@ fn main() {
             "[pocket] replaying z from {p} ({} frames)",
             raw.len() / 4 / dim
         );
-        raw.chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        raw.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
             .collect()
     });
+    // `eos_logit` is computed through int8 chains and is chaotic: a 1e-7 change in
+    // the voice state can move the EOS decision by a frame. When replaying a z file
+    // that ONNX Runtime produced, our loop can therefore ask for one frame past the
+    // end. That is expected, not a crash: reuse the final frame so the extra step
+    // still decodes, and report the overrun so the A/B stays honest about it.
+    let z_frames = z_replay.as_ref().map(|z| z.len() / dim).unwrap_or(0);
+    let mut z_overrun = false;
     let mut noise_fn = |frame: usize| -> Vec<f32> {
         match &z_replay {
             Some(z) => {
-                let all = z.as_slice();
-                let end = (frame + 1) * dim;
-                if end > all.len() {
-                    panic!("z file exhausted at frame {frame}: {} frames available", all.len() / dim);
-                }
-                all[frame * dim..end].to_vec()
+                let last = z_frames.saturating_sub(1);
+                let f = if frame > last {
+                    if !z_overrun {
+                        eprintln!(
+                            "[pocket] note: reached frame {frame} but the z file has {z_frames} \
+                             frames (0..{last}); reusing the last. Our EOS fired later than ONNX \
+                             Runtime's on this input."
+                        );
+                        z_overrun = true;
+                    }
+                    last
+                } else {
+                    frame
+                };
+                z[f * dim..(f + 1) * dim].to_vec()
             }
             None => (0..dim).map(|_| noise.gaussian()).collect(),
         }
@@ -313,8 +331,10 @@ fn npy_to_t(n: &tinytts::pocket::Npy, dt: tinytts::onnx::Dt) -> tinytts::tensor:
         D::I64 => {
             let v: Vec<i64> = n
                 .data
-                .chunks_exact(8)
-                .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .map(|c| i64::from_le_bytes(*c))
                 .collect();
             tinytts::tensor::T::from_i64(n.shape.clone(), v)
         }

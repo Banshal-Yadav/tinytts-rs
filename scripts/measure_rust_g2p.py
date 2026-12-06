@@ -17,7 +17,7 @@ if sys.platform == "win32" and hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-EXE = os.environ.get("G2P_EXE", r"C:\tts-target\release\g2p.exe")
+EXE = os.environ.get("G2P_EXE", os.path.join(REPO, "g2p", "target", "release", "g2p.exe"))
 
 refs = json.load(open(os.path.join(REPO, "heldout_ref.json"), encoding="utf-8"))
 num_pat = re.compile(r"\d")

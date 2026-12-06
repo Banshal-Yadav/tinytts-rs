@@ -1,6 +1,6 @@
 {
-  "source": "C:\\Users\\bansa\\AppData\\Local\\Temp\\nircode\\scratch\\pocket-tts\\voice\\ref.wav",
-  "source_rate": 48000,
+  "source": "voice/ref.wav",
+  "source_rate": 44100,
   "source_samples": 240000,
   "frames": 125,
   "samples": 240000,
