@@ -774,3 +774,18 @@ so it fails rule 10's 3% bar and is dropped. Specs 2 and 4-6 were ranked on the
 assumption that dispatch was the ceiling; that assumption is now measured false,
 and the remaining cost is kernel-bound in `mimi_decoder` (50%) and, until
 section 12, in this transpose path.
+
+### Correction to the speed note in 427ae89
+
+The commit message for 427ae89 says "at 0.90 the file is 1.1 s LONGER than 0.95
+yet was reported as feeling faster, so past a point the pitch drop reads as
+dragging". The observation is the listener's; that explanation was mine and is
+not established. What was actually reported: the 0.95 file (19.12 s) was heard
+as the slower of the two and the 0.90 file (20.18 s) as the faster. A longer file
+sounding faster is not a resample artefact anyone measured here, and a mechanism
+should not have been written into the record that no measurement supports.
+
+What stands, measured: 0.95 is the accepted setting, the recipe is `claude` cut
+to 5 s and then `speed.py --speed 0.95`, and the clip choice is the part with
+evidence behind it (`ref_audit.py`: claude 1.03x the expected length, the other
+nine clips 1.67x to 2.80x).
