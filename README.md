@@ -178,6 +178,43 @@ The bundle (5 ONNX graphs + tokenizer, ~25 MB) is a third-party download and is
 (CC BY 4.0) and attribution. Without it, the cloning tests skip with a message
 and the Paradee runtime is unaffected.
 
+### Getting a usable clone: the reference clip decides
+
+Cloning quality here is a property of the reference clip, not of the text, and
+most clips do not work. The frame loop stops a chunk when the model emits the
+end-of-speech frame; on 9 of 10 clips tested it never does mid-utterance and the
+chunk runs to its full frame budget, so the output is 1.67x to 2.80x the
+expected length and reads as babble. `claude` is the one clip that terminates
+(1.03x). That is the whole difference between the coherent output and the rest,
+and it reproduces in ONNX Runtime, so it is the model's behaviour and not the
+runtime's.
+
+```
+python scripts/verify/ref_audit.py        # ratio per clip; ~1.0 is usable
+```
+
+Clip length matters much less than identity. Output is stable from 3 s; below
+that it drifts 10 to 26 percent. Encode cost grows slightly faster than the clip:
+measured 0.875 s for 2 s, 2.400 s for 5 s, 5.913 s for 10 s (0.44, 0.48 and
+0.59 s per second of audio), so a longer clip costs more than proportionally.
+The settled recipe therefore cuts a 5 s window out of the working clip rather
+than feeding the whole thing. `voice_refs/` is gitignored; reproduce it with
+`scripts/verify/fetch_voice_refs.ps1`.
+
+Duration is then adjusted on the finished WAV. The bundle has no speed input, so
+`speed.py` is a post-processor, deliberately not part of the runtime:
+
+```bash
+# resample: duration and pitch move together (0.95 -> -0.81 semitones)
+python scripts/verify/speed.py in.wav out.wav --speed 0.95
+
+# phase vocoder: duration moves, pitch does not (+0.08 semitones)
+python scripts/verify/speed.py in.wav out.wav --speed 0.95 --mode phase
+```
+
+Settled recipe: a 5 s `claude` window, then 0.95. Encoder 2.18 s, synth 3.82 s,
+18.16 s of audio, 19.12 s after the speed pass.
+
 ## Measured performance
 
 Machine: AMD Ryzen 7 7735HS (Zen 3+, 8C/16T), 16 GB DDR5-5600, Windows 11,
