@@ -548,3 +548,56 @@ now applies correlation only to tensors with more than one element. That one was
 latent in the suite rather than caused by any kernel.
 
 All 15 test suites pass. `enc_nodes` reports 368 nodes compared, 0 divergent.
+
+
+## 10. Encoder elementwise paths: the first measured encoder win
+
+Motivation: cloning a 10 s clip took 15.3 s, and 7.3 s of that was the
+`mimi_encoder`. `encprof` attributed 13.4% of the encoder to five `Where` nodes
+and 12.1% to five `Add` nodes, all shaped `[1,8,2000,2000]`.
+
+The defect was in `elem::where_`. It resolved all three operands through a
+broadcast-offset closure that recomputed the multi-index with two integer
+divisions per dimension per output element, and it called that closure for the
+condition as well. On a 32M-element mask that is the entire cost of the op. It
+was worse than a slow loop: `where_` read the condition via `ints()`, which
+widened a 32M-element Bool mask to 256 MB of i64 before the first element was
+written.
+
+Three flat fast paths now cover the shapes the encoder actually has (scalar
+branch masked fill, the mirror of that, and both branches full). Each indexes
+linearly and needs no division. `isnan` hoists the output slice out of the loop,
+where it was calling `dm()` per element, and `logical` gained a same-shape byte
+compare. `binary_f32_fast` gained a trailing-tile path for
+`[1,8,2000,2000] + [2000,2000]`, which was also falling to the strided path.
+
+The general paths are untouched and still serve every shape the fast paths do
+not name, so this is an addition, not a rewrite.
+
+Measured, interleaved A/B in one session (`A,B,A,B,...`, 5 rounds, both binaries
+baked from a worktree with identical instrumentation):
+
+| | p50 | min | max |
+|---|---|---|---|
+| before | 8714 ms | 8372 ms | 10351 ms |
+| after | 6345 ms | 6130 ms | 6742 ms |
+
+1.37x. Per-op under the same A/B: `Where` 1350 -> 138 ms, `Add` 1280 -> 84 ms,
+`IsNaN` 501 -> 47 ms, `And` 292 -> 83 ms. Full cloning path 10.6 -> 8.6 s.
+
+A correction worth keeping: the first version of this change was reported as
+"10.8 -> 5.5 s (1.96x)" from runs in two different sessions. Rule 11 exists
+precisely because that is not a measurement. The unmodified binary alone measures
+7.4 to 11.2 s across runs on this laptop, so a cross-session ratio can be
+manufactured out of drift. The commit message was amended to the interleaved
+figure.
+
+Correctness: latents bit-identical to before, cloned WAV byte-identical (peak
+0.495, rms 0.0429), `enc_gate` still 37.68 dB, `enc_nodes` 0 divergent, full
+suite 41/41. New tests in `tests/elem.rs` differential the new paths against the
+general strided path, forcing it with I64 operands so the fast paths cannot
+silently cover for it.
+
+What is left: `Conv` is now the top encoder cost at ~1.8 s of the 6.3 s. It
+already runs the AVX2 `sgemm` via `conv_im2col`; the unvectorized part is the
+im2col panel build. Nothing depends on it being done.
