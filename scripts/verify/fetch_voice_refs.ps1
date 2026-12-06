@@ -63,5 +63,16 @@ if ($missing -gt 0) {
     Write-Host "$missing source clip(s) not found. Edit the `$Lux / `$Whisp paths at the top of this script."
     exit 1
 }
+
+# A 5 s cut of claude. Measured: clip LENGTH barely matters past 3 s, but encode
+# cost is linear in it, so 5 s halves the encode (5.3 s -> 2.2 s) and all three
+# chunks of a test paragraph still stop through the model's own EOS. claude is
+# also the only one of the ten clips that terminates at all (ref_audit.py).
+$src = Join-Path $Out "claude.wav"
+$dst = Join-Path $Out "claude_5s.wav"
+ffmpeg -v error -y -i $src -t 5 -ac 1 -ar 24000 -c:a pcm_s16le $dst
+Write-Host ("ok  {0,-18} {1,7:N2}s  (5 s cut of claude)" -f "claude_5s.wav", `
+    [double](ffprobe -v error -show_entries format=duration -of csv=p=0 $dst))
+
 Write-Host ""
-Write-Host "wrote $($Map.Count) clips to $Out"
+Write-Host "wrote $($Map.Count + 1) clips to $Out"
