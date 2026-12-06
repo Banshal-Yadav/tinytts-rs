@@ -60,6 +60,12 @@ scripts/liveness.json
 audio_out/
 samples/say.wav
 
+# Voice-cloning reference clips (Pocket-TTS). Third-party source audio, and
+# derive from clips that are not ours to redistribute. Regenerate with
+# scripts/verify/fetch_voice_refs.ps1 from the paths named there.
+voice_refs/
+voice_out/
+
 # Interleaved A/B benchmark worktrees and their target dirs
 .abwork/
 docs/ab_last.json
