@@ -61,55 +61,6 @@ a **12 ms** load. Full machine specs and methodology below.
 
 Regenerate with `python scripts/user/gen_audio.py`.
 
-## Engineering decisions
-
-The numbers above came from measurements, and several of them replaced earlier
-claims that were wrong. That record is the most useful part of this repository for
-a reviewer, so it is summarized here and written up in full in
-[`docs/DECISIONS.md`](docs/DECISIONS.md).
-
-Each entry is hypothesis, measurement, outcome:
-
-- **A transpose optimization that measured 6.4x and did nothing.** A new blocked
-  transpose kernel beat the old one 6.4x in a microbenchmark. An interleaved A/B
-  of the real binary showed 0.99x. The hot in-graph node is `[1,N,1,64]` with
-  permutation `[0,2,1,3]`, where one axis has extent 1, so the permutation is a
-  row copy and the tiled kernel never runs. The microbenchmark was right about the
-  kernel and wrong about the workload. Fixing the actual case took `Transpose` from
-  83.9 ms to 8.3 ms.
-- **A plausible number nobody checked.** A documentation revision claimed the hot
-  `Tile` node moved 4.2 MB per call and 1.5 GB per synthesis. The real output is
-  97.5 KB, about 1000x below memory bandwidth, so the cost could not be bandwidth.
-  It was the implementation: a division per element and a zero-fill of a buffer
-  that was then overwritten. Rewritten, `Tile` went 336.67 ms to 6.80 ms.
-- **A 1.96x speedup that was really 1.37x.** Absolute milliseconds on this laptop
-  drift over 20% between sessions; an unmodified binary once measured 7.4 s and
-  11.2 s in two sessions. Speed claims now come only from an interleaved A/B in a
-  single session. Applying that rule to my own earlier work cut the reported
-  encoder win from 1.96x to 1.37x, and the README carried the smaller number.
-- **An optimization that was correct and made things worse.** Retrying a chunk
-  when the model does not stop where it should fired exactly as designed and cost
-  2 to 3x, because the retry also failed. Reverted, with the numbers kept so it is
-  not rebuilt.
-- **A right number with the wrong reason attached.** The docs said the
-  end-of-speech frame is *never emitted* on most reference clips, so those chunks
-  run to their full budget. The delivery ratios were measured and are real; the
-  mechanism was not. The frame does fire, at a later position, and a late stop
-  overshoots exactly as a missing one does, so no threshold change can fix it.
-  Caught by re-reading the raw per-frame logits instead of trusting the summary.
-- **What the gates cannot tell you.** Every test here answers "does our arithmetic
-  match ONNX Runtime". When the cloned audio was called robotic, the useful
-  evidence was a control: ONNX Runtime's own output was judged similar and not
-  much better, and nudging ORT's voice state by 1e-7 moves ORT as far from itself
-  (corr 0.778) as this runtime sits from it (corr 0.742). The ceiling is the
-  model, and correlation is not a naturalness metric. That is stated rather than
-  papered over.
-
-Rejected work is recorded too: a chunked `/head` that produced the right length
-and the wrong waveform, a `HashMap` dispatch rewrite that measured 2.9% of
-synthesis before any code was written, and an LSTM input-projection precompute
-that failed and whose patch was reverted unsaved.
-
 ## Input is phoneme ids, not text
 
 The model takes **phoneme token ids**, not characters or words. Grapheme-to-phoneme
